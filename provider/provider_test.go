@@ -1653,6 +1653,12 @@ func TestGetMetadata_UsesTranslationNameNotAlias(t *testing.T) {
 			name: "Portuguese as used in Portugal", contentType: "series", language: "pt-PT", originalLanguage: "eng",
 			translations: []map[string]any{english, brazil, portugal}, wantLanguage: "pt",
 		},
+		{
+			// The script subtag picks TVDB's Traditional Chinese ("zhtw") over Simplified ("zho").
+			name: "Traditional Chinese with a region", contentType: "series", language: "zh-Hant-TW", originalLanguage: "eng",
+			translations: []map[string]any{english, {"language": "zho", "name": "老友记"}, {"language": "zhtw", "name": "六人行"}},
+			wantTitle:    "六人行", wantLanguage: "zh",
+		},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
