@@ -808,11 +808,19 @@ func extractYear(yearStr string) int {
 }
 
 // findTranslationName selects a name translation matching the requested
-// language from embedded translation data. TVDB lists each translation's
+// language from embedded translation data, preferring the requested region's
+// translation where TVDB keeps one per region. TVDB lists each translation's
 // aliases in the same array, marked isAlias; those are not its name.
 func findTranslationName(td *TranslationData, lang string) string {
 	if td == nil {
 		return ""
+	}
+	if regional := tvdbRegionalLanguage(lang); regional != "" {
+		for _, t := range td.NameTranslations {
+			if t.Name != "" && !t.IsAlias && t.Language == regional {
+				return t.Name
+			}
+		}
 	}
 	for _, t := range td.NameTranslations {
 		if t.Name != "" && !t.IsAlias && languageMatches(lang, t.Language) {

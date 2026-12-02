@@ -1605,6 +1605,8 @@ func TestGetMetadata_UsesTranslationNameNotAlias(t *testing.T) {
 	english := map[string]any{"language": "eng", "name": "Friends", "isPrimary": true}
 	french := map[string]any{"language": "fra", "name": "Friends"}
 	alias := map[string]any{"language": "fra", "name": "Entre amis", "isAlias": true}
+	portugal := map[string]any{"language": "por", "name": "Friends"}
+	brazil := map[string]any{"language": "pt", "name": "Uma Família da Pesada"}
 	frenchRecord := map[string]any{"language": "fra", "name": "Friends", "aliases": []string{"Entre amis"}}
 	tests := []struct {
 		name             string
@@ -1613,6 +1615,7 @@ func TestGetMetadata_UsesTranslationNameNotAlias(t *testing.T) {
 		originalLanguage string
 		translations     []map[string]any
 		endpoint         map[string]any // the dedicated translation record; nil answers 404
+		wantTitle        string         // default "Friends"
 		wantLanguage     string
 		wantFallback     bool
 	}{
@@ -1640,6 +1643,15 @@ func TestGetMetadata_UsesTranslationNameNotAlias(t *testing.T) {
 			// toLang3 has no code for Catalan and asks for English instead.
 			name: "endpoint answers in another language", contentType: "series", language: "ca", originalLanguage: "spa",
 			translations: []map[string]any{english}, endpoint: english, wantLanguage: "es", wantFallback: true,
+		},
+		{
+			// TVDB's "por" is Portuguese as used in Portugal and "pt" is Brazilian.
+			name: "Brazilian Portuguese", contentType: "series", language: "pt-BR", originalLanguage: "eng",
+			translations: []map[string]any{english, portugal, brazil}, wantTitle: "Uma Família da Pesada", wantLanguage: "pt",
+		},
+		{
+			name: "Portuguese as used in Portugal", contentType: "series", language: "pt-PT", originalLanguage: "eng",
+			translations: []map[string]any{english, brazil, portugal}, wantLanguage: "pt",
 		},
 	}
 	for _, tt := range tests {
@@ -1687,9 +1699,13 @@ func TestGetMetadata_UsesTranslationNameNotAlias(t *testing.T) {
 			if err != nil {
 				t.Fatalf("GetMetadata() error = %v", err)
 			}
-			if result.Title != "Friends" || result.TitleLanguage != tt.wantLanguage || result.TitleIsFallback != tt.wantFallback {
+			wantTitle := tt.wantTitle
+			if wantTitle == "" {
+				wantTitle = "Friends"
+			}
+			if result.Title != wantTitle || result.TitleLanguage != tt.wantLanguage || result.TitleIsFallback != tt.wantFallback {
 				t.Fatalf("title = %q (language %q, fallback %v), want %q (language %q, fallback %v)",
-					result.Title, result.TitleLanguage, result.TitleIsFallback, "Friends", tt.wantLanguage, tt.wantFallback)
+					result.Title, result.TitleLanguage, result.TitleIsFallback, wantTitle, tt.wantLanguage, tt.wantFallback)
 			}
 		})
 	}

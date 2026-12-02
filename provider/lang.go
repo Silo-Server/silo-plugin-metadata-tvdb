@@ -1,5 +1,7 @@
 package provider
 
+import "strings"
+
 // iso639_1To2 maps ISO 639-1 two-letter codes to ISO 639-2/B three-letter
 // codes used by the TVDB v4 API translation endpoints.
 var iso639_1To2 = map[string]string{
@@ -13,6 +15,23 @@ var iso639_1To2 = map[string]string{
 	"sk": "slk", "el": "ell", "sl": "slv", "ms": "msa",
 	"hi": "hin", "ta": "tam", "te": "tel", "bn": "ben",
 	"fa": "fas",
+}
+
+// tvdbRegionalLanguages maps region-tagged requests to the TVDB language code
+// for that region, for the languages TVDB splits by region: "pt" is Brazilian
+// Portuguese and "por" is Portuguese as used in Portugal; "zho" is Simplified
+// and "zhtw" Traditional Chinese.
+var tvdbRegionalLanguages = map[string]string{
+	"pt-br": "pt", "pt-pt": "por",
+	"zh-hans": "zho", "zh-cn": "zho",
+	"zh-hant": "zhtw", "zh-tw": "zhtw",
+}
+
+// tvdbRegionalLanguage returns the TVDB language code for a region-tagged
+// request such as "pt-BR", and empty when the request names no region TVDB
+// distinguishes.
+func tvdbRegionalLanguage(lang string) string {
+	return tvdbRegionalLanguages[strings.ToLower(strings.ReplaceAll(strings.TrimSpace(lang), "_", "-"))]
 }
 
 // toLang3 converts a language tag (ISO 639-1 or already 3-letter) to the
