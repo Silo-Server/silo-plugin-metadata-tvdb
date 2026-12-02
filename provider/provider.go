@@ -590,11 +590,19 @@ func (p *Provider) GetSeasons(ctx context.Context, req metadata.SeasonsRequest) 
 	}
 	if airedSpecials {
 		// List the aired Specials season only when a special is left for it.
-		unplaced, err := p.unplacedAiredSpecials(ctx, id, seasonType)
+		placed, err := p.placedEpisodeIDs(ctx, id, seasonType)
 		if err != nil {
 			return nil, err
 		}
-		if len(unplaced) == 0 {
+		aired, err := p.client.getAllSeriesEpisodes(ctx, id, officialSeasonType, "")
+		if err != nil {
+			return nil, err
+		}
+		left := false
+		for _, ep := range aired.episodes {
+			left = left || (ep.SeasonNumber == 0 && !placed[ep.ID])
+		}
+		if !left {
 			kept := orderSeasons[:0]
 			for _, season := range orderSeasons {
 				if season.Number != 0 {
@@ -679,27 +687,39 @@ func (p *Provider) GetEpisodes(ctx context.Context, req metadata.EpisodesRequest
 		return nil, err
 	}
 
-	// Another ordering keeps each episode's aired-order coordinates. TVDB
-	// episode IDs are the same in every season type.
-	var aired map[int]EpisodeBaseRecord
-	if source != officialSeasonType {
-		official, err := p.client.getAllSeriesEpisodes(ctx, id, officialSeasonType, "")
+	// Aired Specials standing in for the order's season 0 leave out the ones
+	// the order places in a regular season, so no episode is served twice.
+	var placed map[int]bool
+	if source != seasonType {
+		placed, err = p.placedEpisodeIDs(ctx, id, seasonType)
 		if err != nil {
 			return nil, err
+		}
+	}
+	var inSeason []EpisodeBaseRecord
+	for _, ep := range base.episodes {
+		if ep.SeasonNumber == req.SeasonNumber && !placed[ep.ID] {
+			inSeason = append(inSeason, ep)
+		}
+	}
+	if len(inSeason) == 0 {
+		return nil, nil
+	}
+
+	// Another ordering gives each episode its aired-order coordinates. TVDB
+	// episode IDs are the same in every season type.
+	var aired map[int]EpisodeBaseRecord
+	if seasonType != officialSeasonType {
+		official := base
+		if source != officialSeasonType {
+			official, err = p.client.getAllSeriesEpisodes(ctx, id, officialSeasonType, "")
+			if err != nil {
+				return nil, err
+			}
 		}
 		aired = make(map[int]EpisodeBaseRecord, len(official.episodes))
 		for _, ep := range official.episodes {
 			aired[ep.ID] = ep
-		}
-	}
-
-	// Aired Specials standing in for the order's season 0 leave out the ones
-	// the order places in a regular season, so no episode is served twice.
-	candidates := base.episodes
-	if source != seasonType {
-		candidates, err = p.unplacedAiredSpecials(ctx, id, seasonType)
-		if err != nil {
-			return nil, err
 		}
 	}
 
@@ -718,10 +738,7 @@ func (p *Provider) GetEpisodes(ctx context.Context, req metadata.EpisodesRequest
 	}
 
 	var episodes []metadata.EpisodeResult
-	for _, ep := range candidates {
-		if ep.SeasonNumber != req.SeasonNumber {
-			continue
-		}
+	for _, ep := range inSeason {
 		// The base records are in the series' original language, and a
 		// translation is in the language fetched: toLang3 turns a language
 		// TVDB has no code for into English.

@@ -107,6 +107,8 @@ func (p *Provider) episodeOrderSeasonType(ctx context.Context, seriesID int, ord
 // must have a regular season. TVDB's absolute order, and some DVD orders,
 // have no season 0, so the aired order's Specials season stands in for it
 // (airedSpecials): without it a series in that order would lose its Specials.
+// An order with a season 0 of its own keeps only the specials it lists there;
+// adding the aired ones could put two specials on one number.
 func orderingSeasons(series *SeriesExtendedRecord, seriesID int, ordering string) (seasonType string, seasons []SeasonBaseRecord, airedSpecials bool, err error) {
 	if ordering == "" || ordering == officialSeasonType {
 		return officialSeasonType, seasonsOfType(series, officialSeasonType), false, nil
@@ -131,10 +133,11 @@ func orderingSeasons(series *SeriesExtendedRecord, seriesID int, ordering string
 	return ordering, seasons, airedSpecials, nil
 }
 
-// unplacedAiredSpecials returns the aired order's Specials that seasonType
-// does not place in a regular season. Bleach's DVD volumes, for one, carry
-// every special, and SG-1's absolute order two of them.
-func (p *Provider) unplacedAiredSpecials(ctx context.Context, seriesID int, seasonType string) ([]EpisodeBaseRecord, error) {
+// placedEpisodeIDs returns the IDs of the episodes seasonType places in a
+// regular season. An aired special not among them keeps its aired place when
+// the order borrows the aired Specials season: Bleach's DVD volumes, for one,
+// place every special, and SG-1's absolute order two of them.
+func (p *Provider) placedEpisodeIDs(ctx context.Context, seriesID int, seasonType string) (map[int]bool, error) {
 	ordered, err := p.client.getAllSeriesEpisodes(ctx, seriesID, seasonType, "")
 	if err != nil {
 		return nil, err
@@ -145,26 +148,27 @@ func (p *Provider) unplacedAiredSpecials(ctx context.Context, seriesID int, seas
 			placed[ep.ID] = true
 		}
 	}
-	aired, err := p.client.getAllSeriesEpisodes(ctx, seriesID, officialSeasonType, "")
-	if err != nil {
-		return nil, err
-	}
-	var unplaced []EpisodeBaseRecord
-	for _, ep := range aired.episodes {
-		if ep.SeasonNumber == 0 && !placed[ep.ID] {
-			unplaced = append(unplaced, ep)
-		}
-	}
-	return unplaced, nil
+	return placed, nil
 }
 
-// seasonsOfType returns the series' seasons in the given season type.
+// seasonsOfType returns the series' seasons in the given season type, one per
+// season number. TVDB can hold two records for one season; the lowest ID
+// wins, as in seasonGalleryImages.
 func seasonsOfType(series *SeriesExtendedRecord, slug string) []SeasonBaseRecord {
 	var seasons []SeasonBaseRecord
+	indexByNumber := make(map[int]int)
 	for _, season := range series.Seasons {
-		if seasonTypeSlug(season.Type, series.SeasonTypes) == slug {
-			seasons = append(seasons, season)
+		if seasonTypeSlug(season.Type, series.SeasonTypes) != slug {
+			continue
 		}
+		if i, ok := indexByNumber[season.Number]; ok {
+			if season.ID < seasons[i].ID {
+				seasons[i] = season
+			}
+			continue
+		}
+		indexByNumber[season.Number] = len(seasons)
+		seasons = append(seasons, season)
 	}
 	return seasons
 }

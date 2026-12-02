@@ -289,6 +289,8 @@ func TestGetSeasons_ServesTheOrderingsSeasons(t *testing.T) {
 		{ordering: "", want: []int{0, 1, 2}},
 		// The DVD order has no season 0, so the aired Specials stand in.
 		{ordering: "dvd", want: []int{1, 0}},
+		// Two records for production season 1 make one season.
+		{ordering: "regional", want: []int{1}},
 	} {
 		seasons, err := p.GetSeasons(context.Background(), metadata.SeasonsRequest{
 			ProviderIDs: map[string]string{"tvdb": "500"},
@@ -355,15 +357,24 @@ func TestGetEpisodes_OrderWithoutSpecialsKeepsAiredSpecials(t *testing.T) {
 		var got []string
 		for _, ep := range episodes {
 			got = append(got, ep.ContentID)
-			if ep.SeasonNumber != 0 || ep.EpisodeNumber != 1 || ep.DefaultSeasonNumber != nil || ep.AbsoluteNumber != nil {
-				t.Errorf("%s: special %s = S%dE%d default %v absolute %v, want its aired place and no absolute number",
-					tc.ordering, ep.ContentID, ep.SeasonNumber, ep.EpisodeNumber, ep.DefaultSeasonNumber, ep.AbsoluteNumber)
+			if ep.SeasonNumber != 0 || ep.EpisodeNumber != 1 || orNone(ep.DefaultSeasonNumber) != 0 || orNone(ep.DefaultEpisodeNumber) != 1 || ep.AbsoluteNumber != nil {
+				t.Errorf("%s: special %s = S%dE%d default S%dE%d absolute %v, want its aired place S0E1 and no absolute number",
+					tc.ordering, ep.ContentID, ep.SeasonNumber, ep.EpisodeNumber, orNone(ep.DefaultSeasonNumber), orNone(ep.DefaultEpisodeNumber), ep.AbsoluteNumber)
 			}
 		}
 		if !reflect.DeepEqual(got, tc.want) {
 			t.Errorf("GetEpisodes(%q, season 0) = %v, want %v", tc.ordering, got, tc.want)
 		}
 	}
+	// With no special left for season 0, the answer is empty without a
+	// translation lookup; the test server fails any translated-list request.
+	episodes, err := p.GetEpisodes(context.Background(), metadata.EpisodesRequest{
+		ProviderIDs: ids, SeasonNumber: 0, Language: "de", Ordering: "regional",
+	})
+	if err != nil || len(episodes) != 0 {
+		t.Errorf("GetEpisodes(regional, season 0, de) = %v, %v; want no episodes and no error", episodes, err)
+	}
+
 	// The production order places the only special, so it lists no season 0.
 	seasons, err := p.GetSeasons(context.Background(), metadata.SeasonsRequest{ProviderIDs: ids, Ordering: "regional"})
 	if err != nil {
