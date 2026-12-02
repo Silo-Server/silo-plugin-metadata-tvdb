@@ -584,11 +584,32 @@ func (p *Provider) GetSeasons(ctx context.Context, req metadata.SeasonsRequest) 
 		return nil, err
 	}
 
-	// Filter to official seasons.
-	var officialSeasons []SeasonBaseRecord
-	for _, s := range series.Seasons {
-		if isOfficialSeason(s) {
-			officialSeasons = append(officialSeasons, s)
+	seasonType, orderSeasons, airedSpecials, err := orderingSeasons(series, id, req.Ordering)
+	if err != nil {
+		return nil, err
+	}
+	if airedSpecials {
+		// List the aired Specials season only when a special is left for it.
+		placed, err := p.placedEpisodeIDs(ctx, id, seasonType)
+		if err != nil {
+			return nil, err
+		}
+		aired, err := p.client.getAllSeriesEpisodes(ctx, id, officialSeasonType, "")
+		if err != nil {
+			return nil, err
+		}
+		left := false
+		for _, ep := range aired.episodes {
+			left = left || (ep.SeasonNumber == 0 && !placed[ep.ID])
+		}
+		if !left {
+			kept := orderSeasons[:0]
+			for _, season := range orderSeasons {
+				if season.Number != 0 {
+					kept = append(kept, season)
+				}
+			}
+			orderSeasons = kept
 		}
 	}
 
@@ -599,8 +620,8 @@ func (p *Provider) GetSeasons(ctx context.Context, req metadata.SeasonsRequest) 
 		}
 	}
 
-	seasons := make([]metadata.SeasonResult, len(officialSeasons))
-	for i, s := range officialSeasons {
+	seasons := make([]metadata.SeasonResult, len(orderSeasons))
+	for i, s := range orderSeasons {
 		seasons[i] = metadata.SeasonResult{
 			SeasonNumber: s.Number,
 			PosterPath:   seasonPosterPath(artworkBySeason[s.ID], s.Image, req.Language),
@@ -612,7 +633,7 @@ func (p *Provider) GetSeasons(ctx context.Context, req metadata.SeasonsRequest) 
 		g, gctx := errgroup.WithContext(ctx)
 		g.SetLimit(5)
 
-		for i, s := range officialSeasons {
+		for i, s := range orderSeasons {
 			g.Go(func() error {
 				tr, err := p.client.GetSeasonTranslation(gctx, s.ID, lang3)
 				if err != nil {
@@ -648,12 +669,58 @@ func (p *Provider) GetEpisodes(ctx context.Context, req metadata.EpisodesRequest
 		return nil, fmt.Errorf("tvdb: invalid TVDB ID: %w", err)
 	}
 
-	// Fetch the whole series' episodes in one bulk (paginated, cached) call
-	// instead of one translation round-trip per episode. officialSeasonType
-	// mirrors the previous "official / Aired Order" (Type.ID == 1) filter.
-	base, err := p.client.getAllSeriesEpisodes(ctx, id, officialSeasonType, "")
+	seasonType, airedSpecials, err := p.episodeOrderSeasonType(ctx, id, req.Ordering)
 	if err != nil {
 		return nil, err
+	}
+	// source is the season type whose episodes serve this season: the
+	// order's own, or the aired order for Specials the order has no season for.
+	source := seasonType
+	if airedSpecials && req.SeasonNumber == 0 {
+		source = officialSeasonType
+	}
+
+	// Fetch the whole series' episodes in one bulk (paginated, cached) call
+	// instead of one translation round-trip per episode.
+	base, err := p.client.getAllSeriesEpisodes(ctx, id, source, "")
+	if err != nil {
+		return nil, err
+	}
+
+	// Aired Specials standing in for the order's season 0 leave out the ones
+	// the order places in a regular season, so no episode is served twice.
+	var placed map[int]bool
+	if source != seasonType {
+		placed, err = p.placedEpisodeIDs(ctx, id, seasonType)
+		if err != nil {
+			return nil, err
+		}
+	}
+	var inSeason []EpisodeBaseRecord
+	for _, ep := range base.episodes {
+		if ep.SeasonNumber == req.SeasonNumber && !placed[ep.ID] {
+			inSeason = append(inSeason, ep)
+		}
+	}
+	if len(inSeason) == 0 {
+		return nil, nil
+	}
+
+	// Another ordering gives each episode its aired-order coordinates. TVDB
+	// episode IDs are the same in every season type.
+	var aired map[int]EpisodeBaseRecord
+	if seasonType != officialSeasonType {
+		official := base
+		if source != officialSeasonType {
+			official, err = p.client.getAllSeriesEpisodes(ctx, id, officialSeasonType, "")
+			if err != nil {
+				return nil, err
+			}
+		}
+		aired = make(map[int]EpisodeBaseRecord, len(official.episodes))
+		for _, ep := range official.episodes {
+			aired[ep.ID] = ep
+		}
 	}
 
 	// When a non-native language is requested, pull the translated bulk list
@@ -661,7 +728,7 @@ func (p *Provider) GetEpisodes(ctx context.Context, req metadata.EpisodesRequest
 	translated := map[int]EpisodeBaseRecord{}
 	if needsTranslation(req.Language, base.series.OriginalLanguage) {
 		lang3 := toLang3(req.Language)
-		tr, err := p.client.getAllSeriesEpisodes(ctx, id, officialSeasonType, lang3)
+		tr, err := p.client.getAllSeriesEpisodes(ctx, id, source, lang3)
 		if err != nil {
 			return nil, err
 		}
@@ -671,10 +738,7 @@ func (p *Provider) GetEpisodes(ctx context.Context, req metadata.EpisodesRequest
 	}
 
 	var episodes []metadata.EpisodeResult
-	for _, ep := range base.episodes {
-		if ep.SeasonNumber != req.SeasonNumber {
-			continue
-		}
+	for _, ep := range inSeason {
 		// The base records are in the series' original language, and a
 		// translation is in the language fetched: toLang3 turns a language
 		// TVDB has no code for into English.
@@ -690,8 +754,10 @@ func (p *Provider) GetEpisodes(ctx context.Context, req metadata.EpisodesRequest
 				overview, overviewLanguage = tr.Overview, toLang3(req.Language)
 			}
 		}
-		episodes = append(episodes, metadata.EpisodeResult{
-			ProviderIDs:      map[string]string{"tvdb": strconv.Itoa(ep.ID)},
+		episodeID := strconv.Itoa(ep.ID)
+		result := metadata.EpisodeResult{
+			ContentID:        episodeID,
+			ProviderIDs:      map[string]string{"tvdb": episodeID},
 			SeasonNumber:     ep.SeasonNumber,
 			EpisodeNumber:    ep.Number,
 			Title:            title,
@@ -701,7 +767,17 @@ func (p *Provider) GetEpisodes(ctx context.Context, req metadata.EpisodesRequest
 			Runtime:          ep.Runtime,
 			AirDate:          ep.Aired,
 			StillPath:        ep.Image,
-		})
+		}
+		// TVDB reports 0 when the episode has no absolute number, and can give
+		// a special one, though the absolute count leaves Specials out.
+		if ep.SeasonNumber > 0 && ep.AbsoluteNumber > 0 {
+			result.AbsoluteNumber = &ep.AbsoluteNumber
+		}
+		if airedEp, ok := aired[ep.ID]; ok {
+			result.DefaultSeasonNumber = &airedEp.SeasonNumber
+			result.DefaultEpisodeNumber = &airedEp.Number
+		}
+		episodes = append(episodes, result)
 	}
 
 	return episodes, nil
