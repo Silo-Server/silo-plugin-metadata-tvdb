@@ -64,7 +64,8 @@ func (s *metadataServer) providerForRequest() (*provider.Provider, error) {
 }
 
 // episodeOrderError answers an ordering the series does not have with
-// NOT_FOUND, so the host can fall back to the default order.
+// NOT_FOUND, as the SDK contract asks of an ordering the plugin does not
+// recognize.
 func episodeOrderError(err error) error {
 	if errors.Is(err, provider.ErrUnknownEpisodeOrder) {
 		return status.Error(codes.NotFound, err.Error())

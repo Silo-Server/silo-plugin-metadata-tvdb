@@ -584,9 +584,25 @@ func (p *Provider) GetSeasons(ctx context.Context, req metadata.SeasonsRequest) 
 		return nil, err
 	}
 
-	_, orderSeasons, err := orderingSeasons(series, id, req.Ordering)
+	seasonType, orderSeasons, airedSpecials, err := orderingSeasons(series, id, req.Ordering)
 	if err != nil {
 		return nil, err
+	}
+	if airedSpecials {
+		// List the aired Specials season only when a special is left for it.
+		unplaced, err := p.unplacedAiredSpecials(ctx, id, seasonType)
+		if err != nil {
+			return nil, err
+		}
+		if len(unplaced) == 0 {
+			kept := orderSeasons[:0]
+			for _, season := range orderSeasons {
+				if season.Number != 0 {
+					kept = append(kept, season)
+				}
+			}
+			orderSeasons = kept
+		}
 	}
 
 	artworkBySeason := make(map[int][]ArtworkRecord)
@@ -645,15 +661,20 @@ func (p *Provider) GetEpisodes(ctx context.Context, req metadata.EpisodesRequest
 		return nil, fmt.Errorf("tvdb: invalid TVDB ID: %w", err)
 	}
 
-	seasonType, err := p.episodeOrderSeasonType(ctx, id, req.Ordering)
+	seasonType, airedSpecials, err := p.episodeOrderSeasonType(ctx, id, req.Ordering)
 	if err != nil {
 		return nil, err
 	}
+	// source is the season type whose episodes serve this season: the
+	// order's own, or the aired order for Specials the order has no season for.
+	source := seasonType
+	if airedSpecials && req.SeasonNumber == 0 {
+		source = officialSeasonType
+	}
 
 	// Fetch the whole series' episodes in one bulk (paginated, cached) call
-	// instead of one translation round-trip per episode. officialSeasonType
-	// mirrors the previous "official / Aired Order" (Type.ID == 1) filter.
-	base, err := p.client.getAllSeriesEpisodes(ctx, id, seasonType, "")
+	// instead of one translation round-trip per episode.
+	base, err := p.client.getAllSeriesEpisodes(ctx, id, source, "")
 	if err != nil {
 		return nil, err
 	}
@@ -661,7 +682,7 @@ func (p *Provider) GetEpisodes(ctx context.Context, req metadata.EpisodesRequest
 	// Another ordering keeps each episode's aired-order coordinates. TVDB
 	// episode IDs are the same in every season type.
 	var aired map[int]EpisodeBaseRecord
-	if seasonType != officialSeasonType {
+	if source != officialSeasonType {
 		official, err := p.client.getAllSeriesEpisodes(ctx, id, officialSeasonType, "")
 		if err != nil {
 			return nil, err
@@ -672,12 +693,22 @@ func (p *Provider) GetEpisodes(ctx context.Context, req metadata.EpisodesRequest
 		}
 	}
 
+	// Aired Specials standing in for the order's season 0 leave out the ones
+	// the order places in a regular season, so no episode is served twice.
+	candidates := base.episodes
+	if source != seasonType {
+		candidates, err = p.unplacedAiredSpecials(ctx, id, seasonType)
+		if err != nil {
+			return nil, err
+		}
+	}
+
 	// When a non-native language is requested, pull the translated bulk list
 	// once and index it by episode ID to overlay onto the base records.
 	translated := map[int]EpisodeBaseRecord{}
 	if needsTranslation(req.Language, base.series.OriginalLanguage) {
 		lang3 := toLang3(req.Language)
-		tr, err := p.client.getAllSeriesEpisodes(ctx, id, seasonType, lang3)
+		tr, err := p.client.getAllSeriesEpisodes(ctx, id, source, lang3)
 		if err != nil {
 			return nil, err
 		}
@@ -687,7 +718,7 @@ func (p *Provider) GetEpisodes(ctx context.Context, req metadata.EpisodesRequest
 	}
 
 	var episodes []metadata.EpisodeResult
-	for _, ep := range base.episodes {
+	for _, ep := range candidates {
 		if ep.SeasonNumber != req.SeasonNumber {
 			continue
 		}
@@ -720,8 +751,9 @@ func (p *Provider) GetEpisodes(ctx context.Context, req metadata.EpisodesRequest
 			AirDate:          ep.Aired,
 			StillPath:        ep.Image,
 		}
-		// TVDB reports 0 when the episode has no absolute number.
-		if ep.AbsoluteNumber > 0 {
+		// TVDB reports 0 when the episode has no absolute number, and can give
+		// a special one, though the absolute count leaves Specials out.
+		if ep.SeasonNumber > 0 && ep.AbsoluteNumber > 0 {
 			result.AbsoluteNumber = &ep.AbsoluteNumber
 		}
 		if airedEp, ok := aired[ep.ID]; ok {

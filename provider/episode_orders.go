@@ -15,9 +15,9 @@ import (
 var ErrUnknownEpisodeOrder = errors.New("tvdb: unknown episode order")
 
 // ListEpisodeOrders returns one order per TVDB season type the series has
-// seasons in. The order ID is the season-type slug TVDB uses in
+// regular seasons in. The order ID is the season-type slug TVDB uses in
 // /series/{id}/episodes/{season-type}. A season type listed in seasonTypes
-// without any season is left out: it would serve no episodes.
+// without a regular season is left out: it would serve no regular episodes.
 func (p *Provider) ListEpisodeOrders(ctx context.Context, req metadata.EpisodeOrdersRequest) ([]metadata.EpisodeOrder, error) {
 	tvdbID := req.ProviderIDs["tvdb"]
 	if tvdbID == "" {
@@ -35,6 +35,9 @@ func (p *Provider) ListEpisodeOrders(ctx context.Context, req metadata.EpisodeOr
 	type found struct {
 		typeID int
 		order  metadata.EpisodeOrder
+		// regular holds the season numbers above 0. TVDB can hold two
+		// records with the same number, so the count goes by number.
+		regular map[int]bool
 	}
 	bySlug := make(map[string]*found)
 	for _, season := range series.Seasons {
@@ -44,7 +47,7 @@ func (p *Provider) ListEpisodeOrders(ctx context.Context, req metadata.EpisodeOr
 		}
 		entry, ok := bySlug[slug]
 		if !ok {
-			entry = &found{typeID: season.Type.ID, order: metadata.EpisodeOrder{
+			entry = &found{typeID: season.Type.ID, regular: make(map[int]bool), order: metadata.EpisodeOrder{
 				ID:        slug,
 				Name:      seasonTypeName(season.Type, series.SeasonTypes, slug),
 				Kind:      episodeOrderKind(slug),
@@ -53,12 +56,16 @@ func (p *Provider) ListEpisodeOrders(ctx context.Context, req metadata.EpisodeOr
 			bySlug[slug] = entry
 		}
 		if season.Number > 0 {
-			entry.order.SeasonCount++
+			entry.regular[season.Number] = true
 		}
 	}
 
 	entries := make([]*found, 0, len(bySlug))
 	for _, entry := range bySlug {
+		entry.order.SeasonCount = len(entry.regular)
+		if entry.order.SeasonCount == 0 && !entry.order.IsDefault {
+			continue
+		}
 		entries = append(entries, entry)
 	}
 	// The default order first, then TVDB's season-type order.
@@ -78,34 +85,77 @@ func (p *Provider) ListEpisodeOrders(ctx context.Context, req metadata.EpisodeOr
 	return orders, nil
 }
 
-// episodeOrderSeasonType returns the TVDB season type that serves ordering.
-// The empty ordering and "official" are the aired order and need no lookup;
-// any other ordering must be a season type the series has seasons in.
-func (p *Provider) episodeOrderSeasonType(ctx context.Context, seriesID int, ordering string) (string, error) {
+// episodeOrderSeasonType returns the TVDB season type that serves ordering,
+// and whether that order takes its Specials from the aired order (see
+// orderingSeasons). The empty ordering and "official" are the aired order and
+// need no lookup; any other ordering must be a season type the series has
+// regular seasons in.
+func (p *Provider) episodeOrderSeasonType(ctx context.Context, seriesID int, ordering string) (string, bool, error) {
 	if ordering == "" || ordering == officialSeasonType {
-		return officialSeasonType, nil
+		return officialSeasonType, false, nil
 	}
 	series, err := p.client.GetSeriesExtended(ctx, seriesID)
 	if err != nil {
-		return "", err
+		return "", false, err
 	}
-	seasonType, _, err := orderingSeasons(series, seriesID, ordering)
-	return seasonType, err
+	seasonType, _, airedSpecials, err := orderingSeasons(series, seriesID, ordering)
+	return seasonType, airedSpecials, err
 }
 
 // orderingSeasons returns the season type that serves ordering and the
-// series' seasons in it. The empty ordering is the aired order; any other
-// ordering than the aired order must have seasons.
-func orderingSeasons(series *SeriesExtendedRecord, seriesID int, ordering string) (string, []SeasonBaseRecord, error) {
-	seasonType := officialSeasonType
-	if ordering != "" {
-		seasonType = ordering
+// seasons it lists. The empty ordering is the aired order; any other ordering
+// must have a regular season. TVDB's absolute order, and some DVD orders,
+// have no season 0, so the aired order's Specials season stands in for it
+// (airedSpecials): without it a series in that order would lose its Specials.
+func orderingSeasons(series *SeriesExtendedRecord, seriesID int, ordering string) (seasonType string, seasons []SeasonBaseRecord, airedSpecials bool, err error) {
+	if ordering == "" || ordering == officialSeasonType {
+		return officialSeasonType, seasonsOfType(series, officialSeasonType), false, nil
 	}
-	seasons := seasonsOfType(series, seasonType)
-	if len(seasons) == 0 && seasonType != officialSeasonType {
-		return "", nil, fmt.Errorf("%w %q for series %d", ErrUnknownEpisodeOrder, ordering, seriesID)
+	seasons = seasonsOfType(series, ordering)
+	hasRegular, hasSpecials := false, false
+	for _, season := range seasons {
+		hasRegular = hasRegular || season.Number > 0
+		hasSpecials = hasSpecials || season.Number == 0
 	}
-	return seasonType, seasons, nil
+	if !hasRegular {
+		return "", nil, false, fmt.Errorf("%w %q for series %d", ErrUnknownEpisodeOrder, ordering, seriesID)
+	}
+	if !hasSpecials {
+		for _, season := range seasonsOfType(series, officialSeasonType) {
+			if season.Number == 0 {
+				seasons = append(seasons, season)
+				airedSpecials = true
+			}
+		}
+	}
+	return ordering, seasons, airedSpecials, nil
+}
+
+// unplacedAiredSpecials returns the aired order's Specials that seasonType
+// does not place in a regular season. Bleach's DVD volumes, for one, carry
+// every special, and SG-1's absolute order two of them.
+func (p *Provider) unplacedAiredSpecials(ctx context.Context, seriesID int, seasonType string) ([]EpisodeBaseRecord, error) {
+	ordered, err := p.client.getAllSeriesEpisodes(ctx, seriesID, seasonType, "")
+	if err != nil {
+		return nil, err
+	}
+	placed := make(map[int]bool, len(ordered.episodes))
+	for _, ep := range ordered.episodes {
+		if ep.SeasonNumber > 0 {
+			placed[ep.ID] = true
+		}
+	}
+	aired, err := p.client.getAllSeriesEpisodes(ctx, seriesID, officialSeasonType, "")
+	if err != nil {
+		return nil, err
+	}
+	var unplaced []EpisodeBaseRecord
+	for _, ep := range aired.episodes {
+		if ep.SeasonNumber == 0 && !placed[ep.ID] {
+			unplaced = append(unplaced, ep)
+		}
+	}
+	return unplaced, nil
 }
 
 // seasonsOfType returns the series' seasons in the given season type.

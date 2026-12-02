@@ -14,11 +14,14 @@ import (
 	"github.com/Silo-Server/silo-plugin-tvdb/metadata"
 )
 
-// newEpisodeOrdersTestServer serves series 500 in three TVDB season types.
+// newEpisodeOrdersTestServer serves series 500 in TVDB season types.
 // Aired order has specials plus two seasons; the DVD release folds all five
 // regular episodes into one season and swaps the first two; absolute order is
-// one season counted 1..5. TVDB lists "alternate" in seasonTypes, but the
-// series has no alternate seasons. requests counts every GET by path.
+// one season counted 1..5. Neither has a season 0, as on TVDB. Production
+// order ("regional") places the special as its first episode and holds two
+// records for its season 1. TVDB lists "alternate" in seasonTypes, but the
+// series has no alternate seasons, and "altdvd" has only a season 0.
+// requests counts every GET by path.
 func newEpisodeOrdersTestServer(t *testing.T, requests map[string]*atomic.Int32) *httptest.Server {
 	t.Helper()
 	seasonType := func(id int, slug, name string) map[string]any {
@@ -28,6 +31,8 @@ func newEpisodeOrdersTestServer(t *testing.T, requests map[string]*atomic.Int32)
 	dvd := seasonType(2, "dvd", "DVD Order")
 	absolute := seasonType(3, "absolute", "Absolute Order")
 	alternate := seasonType(4, "alternate", "Alternate Order")
+	regional := seasonType(5, "regional", "Production Order")
+	altdvd := seasonType(6, "altdvd", "Alternate DVD Order")
 
 	episode := func(id, season, number, absoluteNumber int, name string) map[string]any {
 		return map[string]any{
@@ -38,7 +43,8 @@ func newEpisodeOrdersTestServer(t *testing.T, requests map[string]*atomic.Int32)
 	}
 	episodesBySeasonType := map[string][]map[string]any{
 		"official": {
-			episode(900, 0, 1, 0, "Special"),
+			// TVDB can give a special an absolute number.
+			episode(900, 0, 1, 7, "Special"),
 			episode(901, 1, 1, 1, "Pilot"),
 			episode(902, 1, 2, 2, "Second"),
 			episode(903, 1, 3, 3, "Third"),
@@ -58,6 +64,14 @@ func newEpisodeOrdersTestServer(t *testing.T, requests map[string]*atomic.Int32)
 			episode(903, 1, 3, 3, "Third"),
 			episode(904, 1, 4, 4, "Fourth"),
 			episode(905, 1, 5, 5, "Fifth"),
+		},
+		"regional": {
+			episode(900, 1, 1, 0, "Special"),
+			episode(901, 1, 2, 1, "Pilot"),
+			episode(902, 1, 3, 2, "Second"),
+			episode(903, 1, 4, 3, "Third"),
+			episode(904, 1, 5, 4, "Fourth"),
+			episode(905, 1, 6, 5, "Fifth"),
 		},
 	}
 
@@ -87,8 +101,11 @@ func newEpisodeOrdersTestServer(t *testing.T, requests map[string]*atomic.Int32)
 						{"id": 12, "seriesId": 500, "number": 2, "type": official},
 						{"id": 21, "seriesId": 500, "number": 1, "type": dvd},
 						{"id": 31, "seriesId": 500, "number": 1, "type": absolute},
+						{"id": 51, "seriesId": 500, "number": 1, "type": regional},
+						{"id": 52, "seriesId": 500, "number": 1, "type": regional},
+						{"id": 60, "seriesId": 500, "number": 0, "type": altdvd},
 					},
-					"seasonTypes": []map[string]any{official, dvd, absolute, alternate},
+					"seasonTypes": []map[string]any{official, dvd, absolute, alternate, regional, altdvd},
 				},
 			})
 		case r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, "/series/500/episodes/"):
@@ -134,12 +151,14 @@ func TestListEpisodeOrders_OneOrderPerSeasonTypeWithSeasons(t *testing.T) {
 		t.Fatalf("ListEpisodeOrders() error = %v", err)
 	}
 
-	// Alternate is in seasonTypes but has no seasons, so it is not offered.
-	// Season counts leave out Specials, like the series' season count.
+	// Alternate is in seasonTypes but has no seasons, and the alternate DVD
+	// order has only Specials, so neither is offered. Season counts leave out
+	// Specials, like the series' season count, and count a season number once.
 	want := []metadata.EpisodeOrder{
 		{ID: "official", Name: "Aired Order", Kind: "aired", SeasonCount: 2, IsDefault: true},
 		{ID: "dvd", Name: "DVD Order", Kind: "dvd", SeasonCount: 1},
 		{ID: "absolute", Name: "Absolute Order", Kind: "absolute", SeasonCount: 1},
+		{ID: "regional", Name: "Production Order", Kind: "alternate", SeasonCount: 1},
 	}
 	if !reflect.DeepEqual(orders, want) {
 		t.Fatalf("orders = %+v\nwant %+v", orders, want)
@@ -247,8 +266,9 @@ func TestEpisodeOrdering_UnknownOrderingIsNotFound(t *testing.T) {
 	p := newEpisodeOrdersTestProvider(t, nil)
 	ids := map[string]string{"tvdb": "500"}
 
-	// "alternate" is a TVDB season type this series lists without seasons.
-	for _, ordering := range []string{"alternate", "no-such-order"} {
+	// "alternate" is a TVDB season type this series lists without seasons,
+	// and "altdvd" has no regular season.
+	for _, ordering := range []string{"alternate", "altdvd", "no-such-order"} {
 		if _, err := p.GetSeasons(context.Background(), metadata.SeasonsRequest{ProviderIDs: ids, Ordering: ordering}); !errors.Is(err, ErrUnknownEpisodeOrder) {
 			t.Errorf("GetSeasons(%q) error = %v, want ErrUnknownEpisodeOrder", ordering, err)
 		}
@@ -267,7 +287,8 @@ func TestGetSeasons_ServesTheOrderingsSeasons(t *testing.T) {
 		want     []int
 	}{
 		{ordering: "", want: []int{0, 1, 2}},
-		{ordering: "dvd", want: []int{1}},
+		// The DVD order has no season 0, so the aired Specials stand in.
+		{ordering: "dvd", want: []int{1, 0}},
 	} {
 		seasons, err := p.GetSeasons(context.Background(), metadata.SeasonsRequest{
 			ProviderIDs: map[string]string{"tvdb": "500"},
@@ -305,6 +326,52 @@ func TestSeasonTypeNamePrefersTheSeriesName(t *testing.T) {
 	for _, tc := range cases {
 		if got := seasonTypeName(tc.seasonType, known, "regional"); got != tc.want {
 			t.Errorf("%s: seasonTypeName = %q, want %q", tc.name, got, tc.want)
+		}
+	}
+}
+
+// TVDB's absolute order, and some DVD orders, have no season 0. The series
+// keeps its Specials there in their aired place, except a special the order
+// places in a regular season, which it serves once, in that season.
+func TestGetEpisodes_OrderWithoutSpecialsKeepsAiredSpecials(t *testing.T) {
+	t.Parallel()
+	p := newEpisodeOrdersTestProvider(t, nil)
+	ids := map[string]string{"tvdb": "500"}
+
+	for _, tc := range []struct {
+		ordering string
+		want     []string
+	}{
+		{ordering: "absolute", want: []string{"900"}},
+		{ordering: "dvd", want: []string{"900"}},
+		{ordering: "regional", want: nil},
+	} {
+		episodes, err := p.GetEpisodes(context.Background(), metadata.EpisodesRequest{
+			ProviderIDs: ids, SeasonNumber: 0, Language: "en", Ordering: tc.ordering,
+		})
+		if err != nil {
+			t.Fatalf("GetEpisodes(%q, season 0) error = %v", tc.ordering, err)
+		}
+		var got []string
+		for _, ep := range episodes {
+			got = append(got, ep.ContentID)
+			if ep.SeasonNumber != 0 || ep.EpisodeNumber != 1 || ep.DefaultSeasonNumber != nil || ep.AbsoluteNumber != nil {
+				t.Errorf("%s: special %s = S%dE%d default %v absolute %v, want its aired place and no absolute number",
+					tc.ordering, ep.ContentID, ep.SeasonNumber, ep.EpisodeNumber, ep.DefaultSeasonNumber, ep.AbsoluteNumber)
+			}
+		}
+		if !reflect.DeepEqual(got, tc.want) {
+			t.Errorf("GetEpisodes(%q, season 0) = %v, want %v", tc.ordering, got, tc.want)
+		}
+	}
+	// The production order places the only special, so it lists no season 0.
+	seasons, err := p.GetSeasons(context.Background(), metadata.SeasonsRequest{ProviderIDs: ids, Ordering: "regional"})
+	if err != nil {
+		t.Fatalf("GetSeasons(regional) error = %v", err)
+	}
+	for _, season := range seasons {
+		if season.SeasonNumber == 0 {
+			t.Errorf("GetSeasons(regional) lists season 0 with no special left for it")
 		}
 	}
 }
