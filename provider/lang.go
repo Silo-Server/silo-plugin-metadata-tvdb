@@ -1,5 +1,7 @@
 package provider
 
+import "strings"
+
 // iso639_1To2 maps ISO 639-1 two-letter codes to ISO 639-2/B three-letter
 // codes used by the TVDB v4 API translation endpoints.
 var iso639_1To2 = map[string]string{
@@ -13,6 +15,46 @@ var iso639_1To2 = map[string]string{
 	"sk": "slk", "el": "ell", "sl": "slv", "ms": "msa",
 	"hi": "hin", "ta": "tam", "te": "tel", "bn": "ben",
 	"fa": "fas",
+}
+
+// tvdbRegionalLanguage returns the TVDB language code for a request that names
+// a region or script TVDB keeps separately, and empty otherwise. TVDB's "pt" is
+// Brazilian Portuguese and "por" is Portuguese as used in Portugal; "zho" is
+// Simplified and "zhtw" Traditional Chinese. A Chinese script subtag
+// ("zh-Hant-TW") wins over the region.
+func tvdbRegionalLanguage(lang string) string {
+	subtags := strings.Split(strings.ToLower(strings.ReplaceAll(strings.TrimSpace(lang), "_", "-")), "-")
+	has := func(values ...string) bool {
+		for _, subtag := range subtags[1:] {
+			for _, value := range values {
+				if subtag == value {
+					return true
+				}
+			}
+		}
+		return false
+	}
+	switch subtags[0] {
+	case "pt":
+		switch {
+		case has("br"):
+			return "pt"
+		case has("pt"):
+			return "por"
+		}
+	case "zh":
+		switch {
+		case has("hant"):
+			return "zhtw"
+		case has("hans"):
+			return "zho"
+		case has("tw", "hk", "mo"):
+			return "zhtw"
+		case has("cn", "sg"):
+			return "zho"
+		}
+	}
+	return ""
 }
 
 // toLang3 converts a language tag (ISO 639-1 or already 3-letter) to the
