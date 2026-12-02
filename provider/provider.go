@@ -190,9 +190,12 @@ func appendTitleAlias(aliases []metadata.TitleAlias, title, language, kind strin
 	return append(aliases, metadata.TitleAlias{Title: title, Language: language, Kind: kind})
 }
 
-func titleIsFallback(requested, originalLanguage, title, original string) bool {
-	return strings.TrimSpace(requested) != "" && !languageMatches(requested, originalLanguage) &&
-		strings.EqualFold(strings.TrimSpace(title), strings.TrimSpace(original))
+// titleIsFallback reports whether the title is the original-language name
+// standing in for a missing translation. It asks whether a translation was
+// found, not whether the title differs from the original: a translation can
+// carry the same name as the original (Friends in French).
+func titleIsFallback(requested, originalLanguage string, translated bool) bool {
+	return !translated && strings.TrimSpace(requested) != "" && !languageMatches(requested, originalLanguage)
 }
 
 // textLanguage returns the ISO 639-1 language of text when it is not in the
@@ -206,8 +209,8 @@ func textLanguage(requested, language, text string) string {
 	return toLang1(language)
 }
 
-func resolvedTitleLanguage(requested, originalLanguage, title, original string) string {
-	if titleIsFallback(requested, originalLanguage, title, original) {
+func resolvedTitleLanguage(requested, originalLanguage string, translated bool) string {
+	if titleIsFallback(requested, originalLanguage, translated) {
 		return toLang1(originalLanguage)
 	}
 	if requested != "" {
@@ -307,14 +310,15 @@ func (p *Provider) getMovieMetadata(ctx context.Context, id int, lang string) (*
 	}
 
 	title := movie.Name
+	titleTranslated := false
 	overview, overviewLanguage := findTranslationOverview(movie.Translations, lang)
 	if needsTranslation(lang, movie.OriginalLanguage) {
 		// Try embedded translations first (movie endpoint includes ?meta=translations).
 		if name := findTranslationName(movie.Translations, lang); name != "" {
-			title = name
+			title, titleTranslated = name, true
 		}
 		// Fall back to dedicated translation endpoint for any missing fields.
-		if title == movie.Name || overview == "" {
+		if !titleTranslated || overview == "" {
 			tr, err := p.client.GetMovieTranslation(ctx, id, toLang3(lang))
 			if err != nil {
 				slog.Warn("tvdb: movie translation fetch failed", "movie_id", id, "lang", lang, "error", err)
@@ -322,8 +326,10 @@ func (p *Provider) getMovieMetadata(ctx context.Context, id int, lang string) (*
 				if tr.Overview != "" && overview == "" {
 					overview, overviewLanguage = tr.Overview, toLang3(lang)
 				}
-				if tr.Name != "" && title == movie.Name {
-					title = tr.Name
+				// toLang3 asks for English when it has no code for lang, so
+				// check the record is in the requested language.
+				if tr.Name != "" && !titleTranslated && languageMatches(lang, tr.Language) {
+					title, titleTranslated = tr.Name, true
 				}
 			}
 		}
@@ -336,8 +342,8 @@ func (p *Provider) getMovieMetadata(ctx context.Context, id int, lang string) (*
 		OriginalLanguage:     toLang1(movie.OriginalLanguage),
 		TitleAliases:         extendedAliases(title, movie.Name, movie.OriginalLanguage, movie.Aliases, movie.Translations),
 		TitleAliasesComplete: true,
-		TitleLanguage:        resolvedTitleLanguage(lang, movie.OriginalLanguage, title, movie.Name),
-		TitleIsFallback:      titleIsFallback(lang, movie.OriginalLanguage, title, movie.Name),
+		TitleLanguage:        resolvedTitleLanguage(lang, movie.OriginalLanguage, titleTranslated),
+		TitleIsFallback:      titleIsFallback(lang, movie.OriginalLanguage, titleTranslated),
 		Overview:             overview,
 		OverviewLanguage:     textLanguage(lang, overviewLanguage, overview),
 		Runtime:              movie.Runtime,
@@ -385,24 +391,27 @@ func (p *Provider) getSeriesMetadata(ctx context.Context, id int, lang string) (
 	}
 
 	title := series.Name
+	titleTranslated := false
 	// The base record's overview is in the series' original language.
 	overview, overviewLanguage := series.Overview, series.OriginalLanguage
 	if needsTranslation(lang, series.OriginalLanguage) {
 		// Try embedded translations first (series endpoint now includes ?meta=translations).
 		if name := findTranslationName(series.Translations, lang); name != "" {
-			title = name
+			title, titleTranslated = name, true
 		}
 		if ov, ovLanguage := findTranslationOverview(series.Translations, lang); ov != "" {
 			overview, overviewLanguage = ov, ovLanguage
 		}
 		// Fall back to dedicated translation endpoint for any missing fields.
-		if title == series.Name || overview == series.Overview {
+		if !titleTranslated || overview == series.Overview {
 			tr, err := p.client.GetSeriesTranslation(ctx, id, toLang3(lang))
 			if err != nil {
 				slog.Warn("tvdb: series translation fetch failed", "series_id", id, "lang", lang, "error", err)
 			} else if tr != nil {
-				if tr.Name != "" && title == series.Name {
-					title = tr.Name
+				// toLang3 asks for English when it has no code for lang, so
+				// check the record is in the requested language.
+				if tr.Name != "" && !titleTranslated && languageMatches(lang, tr.Language) {
+					title, titleTranslated = tr.Name, true
 				}
 				if tr.Overview != "" && overview == series.Overview {
 					overview, overviewLanguage = tr.Overview, toLang3(lang)
@@ -418,8 +427,8 @@ func (p *Provider) getSeriesMetadata(ctx context.Context, id int, lang string) (
 		OriginalLanguage:     toLang1(series.OriginalLanguage),
 		TitleAliases:         extendedAliases(title, series.Name, series.OriginalLanguage, series.Aliases, series.Translations),
 		TitleAliasesComplete: true,
-		TitleLanguage:        resolvedTitleLanguage(lang, series.OriginalLanguage, title, series.Name),
-		TitleIsFallback:      titleIsFallback(lang, series.OriginalLanguage, title, series.Name),
+		TitleLanguage:        resolvedTitleLanguage(lang, series.OriginalLanguage, titleTranslated),
+		TitleIsFallback:      titleIsFallback(lang, series.OriginalLanguage, titleTranslated),
 		Overview:             overview,
 		OverviewLanguage:     textLanguage(lang, overviewLanguage, overview),
 		Year:                 extractYear(series.Year),
@@ -799,13 +808,14 @@ func extractYear(yearStr string) int {
 }
 
 // findTranslationName selects a name translation matching the requested
-// language from embedded translation data.
+// language from embedded translation data. TVDB lists each translation's
+// aliases in the same array, marked isAlias; those are not its name.
 func findTranslationName(td *TranslationData, lang string) string {
 	if td == nil {
 		return ""
 	}
 	for _, t := range td.NameTranslations {
-		if t.Name != "" && languageMatches(lang, t.Language) {
+		if t.Name != "" && !t.IsAlias && languageMatches(lang, t.Language) {
 			return t.Name
 		}
 	}

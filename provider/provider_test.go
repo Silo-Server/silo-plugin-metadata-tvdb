@@ -1593,3 +1593,104 @@ func TestGetSeriesMetadataCarriesShowStatus(t *testing.T) {
 		t.Fatalf("ShowStatus = %q, want %q", result.ShowStatus, "Continuing")
 	}
 }
+
+// TVDB lists a translation's aliases in nameTranslations beside the
+// translation itself, marked isAlias, and the French translation of an English
+// series is often named exactly like the original (Friends, aliased "Entre
+// amis"). The title must be the translation's name, reported in the requested
+// language, so the server does not swap in an alias.
+func TestGetMetadata_UsesTranslationNameNotAlias(t *testing.T) {
+	t.Parallel()
+
+	english := map[string]any{"language": "eng", "name": "Friends", "isPrimary": true}
+	french := map[string]any{"language": "fra", "name": "Friends"}
+	alias := map[string]any{"language": "fra", "name": "Entre amis", "isAlias": true}
+	frenchRecord := map[string]any{"language": "fra", "name": "Friends", "aliases": []string{"Entre amis"}}
+	tests := []struct {
+		name             string
+		contentType      string
+		language         string
+		originalLanguage string
+		translations     []map[string]any
+		endpoint         map[string]any // the dedicated translation record; nil answers 404
+		wantLanguage     string
+		wantFallback     bool
+	}{
+		{
+			name: "series translation named like the original", contentType: "series", language: "fr", originalLanguage: "eng",
+			translations: []map[string]any{english, french, alias}, wantLanguage: "fr",
+		},
+		{
+			name: "series alias listed first", contentType: "series", language: "fr", originalLanguage: "eng",
+			translations: []map[string]any{english, alias, french}, wantLanguage: "fr",
+		},
+		{
+			name: "movie translation named like the original", contentType: "movie", language: "fr", originalLanguage: "eng",
+			translations: []map[string]any{english, alias, french}, wantLanguage: "fr",
+		},
+		{
+			name: "translation only from the dedicated endpoint", contentType: "series", language: "fr", originalLanguage: "eng",
+			translations: []map[string]any{english, alias}, endpoint: frenchRecord, wantLanguage: "fr",
+		},
+		{
+			name: "series with only an alias", contentType: "series", language: "fr", originalLanguage: "eng",
+			translations: []map[string]any{english, alias}, wantLanguage: "en", wantFallback: true,
+		},
+		{
+			// toLang3 has no code for Catalan and asks for English instead.
+			name: "endpoint answers in another language", contentType: "series", language: "ca", originalLanguage: "spa",
+			translations: []map[string]any{english}, endpoint: english, wantLanguage: "es", wantFallback: true,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			base := "/series/100"
+			if tt.contentType == "movie" {
+				base = "/movies/100"
+			}
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				switch {
+				case r.Method == http.MethodPost && r.URL.Path == "/login":
+					_ = json.NewEncoder(w).Encode(map[string]any{"status": "success", "data": map[string]any{"token": "test-token"}})
+				case r.Method == http.MethodGet && r.URL.Path == base+"/extended":
+					_ = json.NewEncoder(w).Encode(map[string]any{
+						"status": "success",
+						"data": map[string]any{
+							"id": 100, "name": "Friends", "overview": "Original overview",
+							"originalLanguage": tt.originalLanguage, "year": "1994",
+							"translations": map[string]any{"nameTranslations": tt.translations},
+						},
+					})
+				case r.Method == http.MethodGet && r.URL.Path == base+"/translations/"+toLang3(tt.language):
+					if tt.endpoint == nil {
+						http.NotFound(w, r)
+						return
+					}
+					_ = json.NewEncoder(w).Encode(map[string]any{"status": "success", "data": tt.endpoint})
+				default:
+					t.Errorf("unexpected request: %s %s", r.Method, r.URL.String())
+					http.NotFound(w, r)
+				}
+			}))
+			defer server.Close()
+
+			client := NewClient(1000)
+			client.SetBaseURL(server.URL)
+			result, err := NewProviderWithClient(client).GetMetadata(context.Background(), metadata.MetadataRequest{
+				ProviderIDs: map[string]string{"tvdb": "100"},
+				ContentType: tt.contentType,
+				Language:    tt.language,
+			})
+			if err != nil {
+				t.Fatalf("GetMetadata() error = %v", err)
+			}
+			if result.Title != "Friends" || result.TitleLanguage != tt.wantLanguage || result.TitleIsFallback != tt.wantFallback {
+				t.Fatalf("title = %q (language %q, fallback %v), want %q (language %q, fallback %v)",
+					result.Title, result.TitleLanguage, result.TitleIsFallback, "Friends", tt.wantLanguage, tt.wantFallback)
+			}
+		})
+	}
+}
