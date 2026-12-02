@@ -175,20 +175,26 @@ func seasonsOfType(series *SeriesExtendedRecord, slug string) []SeasonBaseRecord
 
 // seasonTypeSlug returns the season type's TVDB slug ("official", "dvd", ...).
 // A season record without the slug takes it from the series' seasonTypes by
-// ID. Type 1 is always the official (aired) order, as isOfficialSeason has it.
+// ID. Only type 1 is the official (aired) order, as isOfficialSeason has it:
+// another type that calls itself "official" gets no slug, so it can neither
+// join nor replace an aired season.
 func seasonTypeSlug(seasonType SeasonType, known []SeasonType) string {
 	if seasonType.ID == officialSeasonTypeID {
 		return officialSeasonType
 	}
-	if seasonType.Type != "" {
-		return seasonType.Type
-	}
-	for _, candidate := range known {
-		if candidate.ID == seasonType.ID && candidate.Type != "" {
-			return candidate.Type
+	slug := seasonType.Type
+	if slug == "" {
+		for _, candidate := range known {
+			if candidate.ID == seasonType.ID && candidate.Type != "" {
+				slug = candidate.Type
+				break
+			}
 		}
 	}
-	return ""
+	if slug == officialSeasonType {
+		return ""
+	}
+	return slug
 }
 
 // seasonTypeName names a season type: the series' own name for it

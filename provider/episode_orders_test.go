@@ -386,3 +386,26 @@ func TestGetEpisodes_OrderWithoutSpecialsKeepsAiredSpecials(t *testing.T) {
 		}
 	}
 }
+
+// Only TVDB season type 1 is the aired order, as isOfficialSeason has it. A
+// record of another type that names itself "official" must not join or
+// replace an aired season.
+func TestSeasonTypeSlugOfficialIsTypeOne(t *testing.T) {
+	t.Parallel()
+	known := []SeasonType{{ID: 2, Type: "dvd"}, {ID: 9, Type: "official"}}
+	cases := []struct {
+		seasonType SeasonType
+		want       string
+	}{
+		{SeasonType{ID: 1}, "official"},
+		{SeasonType{ID: 1, Type: "dvd"}, "official"},
+		{SeasonType{ID: 2}, "dvd"},
+		{SeasonType{ID: 9}, ""},
+		{SeasonType{ID: 7, Type: "official"}, ""},
+	}
+	for _, tc := range cases {
+		if got := seasonTypeSlug(tc.seasonType, known); got != tc.want {
+			t.Errorf("seasonTypeSlug(%+v) = %q, want %q", tc.seasonType, got, tc.want)
+		}
+	}
+}
