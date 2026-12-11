@@ -261,6 +261,30 @@ func TestGetImagesReturnsArtworkImageURLs(t *testing.T) {
 	}
 }
 
+func TestMovieMetadataRequiresTitleAfterTranslation(t *testing.T) {
+	client := NewClient(100)
+	client.httpClient.Transport = new(movieTransport) // Only a poster.
+	p := NewProviderWithClient(client)
+	ids := map[string]string{"tvdb": "42"}
+	req := metadata.MetadataRequest{ContentType: "movie", ProviderIDs: ids}
+	if got, err := p.GetMetadata(t.Context(), req); err == nil || got != nil {
+		t.Fatalf("poster alone yielded metadata %+v, error %v", got, err)
+	}
+	images, err := p.GetImages(t.Context(), metadata.ImageRequest{ContentType: "movie", ProviderIDs: ids})
+	if err != nil || len(images) != 1 || images[0].URL != "poster.jpg" {
+		t.Fatalf("missing movie artwork: %+v, %v", images, err)
+	}
+
+	client = NewClient(100)
+	client.httpClient.Transport = &movieTransport{firstReply: `{"status":"success","data":{"id":42,"originalLanguage":"eng",
+		"translations":{"nameTranslations":[{"language":"eng","name":"Translated"}],"overviewTranslations":[{"language":"eng","overview":"Plot"}]}}}`}
+	req.Language = "en"
+	got, err := NewProviderWithClient(client).GetMetadata(t.Context(), req)
+	if err != nil || got == nil || !got.HasMetadata || got.Title != "Translated" {
+		t.Fatalf("expected translated movie title, got %+v, %v", got, err)
+	}
+}
+
 func TestGetImagesUsesMovieClearLogoNotClearArt(t *testing.T) {
 	t.Parallel()
 

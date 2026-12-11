@@ -162,7 +162,8 @@ func TestMovieCacheRetriesInvalidResponses(t *testing.T) {
 		"null data": `{"status":"success","data":null}`,
 		"no status": `{"data":{"id":42}}`,
 		"failure":   `{"status":"failure","data":{"id":42}}`,
-		"wrong id":  `{"status":"success","data":{"id":43}}`,
+		"wrong id":  `{"status":"success","data":{"id":43,"name":"Not it"}}`,
+		"id only":   `{"status":"success","data":{"id":42}}`,
 		"malformed": valid + "!",
 	} {
 		t.Run(name, func(t *testing.T) {
@@ -201,6 +202,21 @@ func (m *movieTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 		}
 	}
 	return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(body))}, nil
+}
+
+func TestMovieCacheReturnsIndependentRecords(t *testing.T) {
+	client := NewClient(100)
+	transport := &movieTransport{firstReply: `{"status":"success","data":{"id":42,"name":"Feature","characters":[{"name":"Actor"}]}}`}
+	client.httpClient.Transport = transport
+	first, err := client.GetMovieExtended(t.Context(), 42)
+	if err != nil {
+		t.Fatal(err)
+	}
+	first.Characters[0].Name = "changed"
+	second, err := client.GetMovieExtended(t.Context(), 42)
+	if err != nil || second.Characters[0].Name != "Actor" || transport.gets != 1 {
+		t.Fatalf("cached movie reused the decoded record or refetched it: %+v, %v, requests %d", second, err, transport.gets)
+	}
 }
 
 func TestMovieCacheByteLimitAndIdleExpiry(t *testing.T) {

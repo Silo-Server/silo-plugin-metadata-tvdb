@@ -44,7 +44,7 @@ const (
 	episodesCacheMaxEntries       = 512
 	seriesExtendedCacheMaxEntries = 512
 	movieExtendedCacheMaxEntries  = 2048
-	movieExtendedCacheMaxBytes    = 32 << 20 // Uncompressed JSON bytes across cached movies.
+	movieExtendedCacheMaxBytes    = 32 << 20 // Capacity of retained movie JSON buffers.
 	httpMaxIdleConns              = 128
 	httpMaxIdlePerHost            = 64
 )
@@ -81,12 +81,7 @@ type Client struct {
 
 	episodesCache       *responseCache[string, *seriesEpisodes]
 	seriesExtendedCache *responseCache[int, *SeriesExtendedRecord]
-	movieExtendedCache  *responseCache[int, *movieResponse]
-}
-
-type movieResponse struct {
-	apiResponse[MovieExtendedRecord]
-	size int
+	movieExtendedCache  *responseCache[int, []byte]
 }
 
 // seriesEpisodes is the assembled (all-pages) result of the bulk episodes
@@ -112,9 +107,9 @@ func NewClient(rateLimit int) *Client {
 	if rateLimit <= 0 {
 		rateLimit = 50
 	}
-	movies := newResponseCache[int, *movieResponse](movieExtendedCacheTTL, movieExtendedCacheMaxEntries)
+	movies := newResponseCache[int, []byte](movieExtendedCacheTTL, movieExtendedCacheMaxEntries)
 	movies.maxBytes = movieExtendedCacheMaxBytes
-	movies.sizeOf = func(resp *movieResponse) int { return resp.size }
+	movies.sizeOf = func(data []byte) int { return cap(data) }
 	return &Client{
 		httpClient:              newHTTPClient(),
 		apiKey:                  defaultAPIKey,
@@ -564,19 +559,22 @@ func (c *Client) GetMovieExtended(ctx context.Context, id int) (*MovieExtendedRe
 	if id <= 0 {
 		return nil, fmt.Errorf("tvdb: invalid movie ID %d", id)
 	}
-	resp, err := c.movieExtendedCache.getOrFetch(ctx, id, func(fetchCtx context.Context) (*movieResponse, error) {
+	// Decoded cast and artwork arrays can be much larger than the JSON.
+	// Retain only the validated bytes. Each caller owns its decoded record.
+	var movie apiResponse[MovieExtendedRecord]
+	raw, err := c.movieExtendedCache.getOrFetch(ctx, id, func(fetchCtx context.Context) ([]byte, error) {
 		path := fmt.Sprintf("/movies/%d/extended?meta=translations", id)
-		var movie movieResponse
+		var data []byte
 		err := c.get(fetchCtx, path, func(body io.Reader) error {
-			data, err := io.ReadAll(io.LimitReader(body, maxResponseBody+1))
+			var err error
+			data, err = io.ReadAll(io.LimitReader(body, maxResponseBody+1))
 			if err != nil {
 				return err
 			}
 			if len(data) > maxResponseBody {
 				return fmt.Errorf("movie response exceeds %d bytes", maxResponseBody)
 			}
-			movie.size = len(data)
-			return json.Unmarshal(data, &movie.apiResponse)
+			return json.Unmarshal(data, &movie)
 		})
 		if err != nil {
 			return nil, err
@@ -584,12 +582,23 @@ func (c *Client) GetMovieExtended(ctx context.Context, id int) (*MovieExtendedRe
 		if movie.Status != "success" || movie.Data.ID != id {
 			return nil, fmt.Errorf("tvdb: invalid response for movie %d", id)
 		}
-		return &movie, nil
+		if strings.TrimSpace(movie.Data.Name) == "" && strings.TrimSpace(movie.Data.Image) == "" &&
+			len(movie.Data.Artworks) == 0 && (movie.Data.Translations == nil || len(movie.Data.Translations.NameTranslations) == 0) {
+			return nil, fmt.Errorf("tvdb: missing title and artwork for movie %d", id)
+		}
+		return bytes.Clone(bytes.TrimSpace(data)), nil
 	})
 	if err != nil {
 		return nil, err
 	}
-	return &resp.Data, nil
+	// The caller that did the fetch already decoded the response. Cache
+	// hits and other waiters on that fetch receive the same validated JSON.
+	if movie.Data.ID == 0 {
+		if err := json.Unmarshal(raw, &movie); err != nil {
+			return nil, fmt.Errorf("tvdb: decode cached movie: %w", err)
+		}
+	}
+	return &movie.Data, nil
 }
 
 // GetSeasonExtended fetches the extended record for a season including

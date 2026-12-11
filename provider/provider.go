@@ -312,7 +312,7 @@ func (p *Provider) getMovieMetadata(ctx context.Context, id int, lang string) (*
 	title := movie.Name
 	titleTranslated := false
 	overview, overviewLanguage := findTranslationOverview(movie.Translations, lang)
-	if needsTranslation(lang, movie.OriginalLanguage) {
+	if needsTranslation(lang, movie.OriginalLanguage) || (lang != "" && strings.TrimSpace(title) == "") {
 		// Try embedded translations first (movie endpoint includes ?meta=translations).
 		if name := findTranslationName(movie.Translations, lang); name != "" {
 			title, titleTranslated = name, true
@@ -333,6 +333,10 @@ func (p *Provider) getMovieMetadata(ctx context.Context, id int, lang string) (*
 				}
 			}
 		}
+	}
+
+	if strings.TrimSpace(title) == "" {
+		return nil, fmt.Errorf("tvdb: missing title for movie %d", id)
 	}
 
 	result := &metadata.MetadataResult{
