@@ -283,7 +283,7 @@ func (c *Client) doGet(ctx context.Context, path string, dest any) error {
 		reqURL := baseURL + path
 
 		// Every HTTP attempt, retries included, goes through the rate limiter.
-		if err := c.limiter.Wait(ctx); err != nil {
+		if err := c.waitRateLimit(ctx); err != nil {
 			return err
 		}
 
@@ -324,10 +324,15 @@ func (c *Client) doGet(ctx context.Context, path string, dest any) error {
 			if delay, ok := retryAfterDelay(resp.Header.Get("Retry-After"), time.Now()); ok {
 				_ = resp.Body.Close()
 				wait := delay + time.Duration(rand.Int64N(int64(proxyRetryJitter)))
-				if deadline, ok := ctx.Deadline(); ok && time.Until(deadline) <= wait {
+				deadlineErr := func() error {
 					return fmt.Errorf("tvdb: metadata proxy HTTP %d and Retry-After %s would exceed caller deadline", resp.StatusCode, delay)
 				}
+				clearWait, ok := checkWaitBudget(ctx, wait, deadlineErr)
+				if !ok {
+					return deadlineErr()
+				}
 				if backpressure+wait > c.proxyBackpressureBudget {
+					clearWait()
 					return fmt.Errorf("tvdb: metadata proxy HTTP %d still busy after waiting %s", resp.StatusCode, backpressure.Round(time.Second))
 				}
 				backpressure += wait
@@ -337,9 +342,13 @@ func (c *Client) doGet(ctx context.Context, path string, dest any) error {
 					"retry_after", delay.String(),
 					"wait", wait.String(),
 				)
+				timer := time.NewTimer(wait)
 				select {
-				case <-time.After(wait):
+				case <-timer.C:
+					clearWait()
 				case <-ctx.Done():
+					timer.Stop()
+					clearWait()
 					return ctx.Err()
 				}
 				attempt-- // backpressure waits do not use up maxRetries
@@ -409,6 +418,50 @@ func (c *Client) doGet(ctx context.Context, path string, dest any) error {
 		return nil
 	}
 	return fmt.Errorf("tvdb: max retries exceeded")
+}
+
+// waitRateLimit waits for a rate-limiter token while preserving per-waiter
+// deadline checks on coalesced cache fetches.
+func (c *Client) waitRateLimit(ctx context.Context) error {
+	budget := waitBudgetFromContext(ctx)
+	if budget == nil {
+		return c.limiter.Wait(ctx)
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	now := time.Now()
+	r := c.limiter.ReserveN(now, 1)
+	if !r.OK() {
+		return fmt.Errorf("tvdb: rate limiter burst %d cannot serve request", c.limiter.Burst())
+	}
+	delay := r.DelayFrom(now)
+	if delay == 0 {
+		return nil
+	}
+	deadlineErr := func() error {
+		return fmt.Errorf("rate: Wait(n=1) would exceed context deadline")
+	}
+	if delay == rate.InfDuration {
+		r.CancelAt(now)
+		return deadlineErr()
+	}
+	clearWait, ok := budget.check(delay, deadlineErr)
+	if !ok {
+		r.CancelAt(now)
+		return deadlineErr()
+	}
+	timer := time.NewTimer(delay)
+	select {
+	case <-timer.C:
+		clearWait()
+		return nil
+	case <-ctx.Done():
+		timer.Stop()
+		clearWait()
+		r.Cancel()
+		return ctx.Err()
+	}
 }
 
 // retryAfterOrDefault parses the Retry-After header (seconds) or falls back

@@ -6,10 +6,13 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"golang.org/x/time/rate"
 )
 
 func TestNewClientConfiguresIdleConnectionPool(t *testing.T) {
@@ -106,7 +109,7 @@ func TestClientCoalescesConcurrentSeriesEpisodesAndCachesMovies(t *testing.T) {
 		c := client.episodesCache.inflight[key]
 		w := 0
 		if c != nil {
-			w = c.waiters
+			w = len(c.waiters)
 		}
 		client.episodesCache.mu.Unlock()
 		if w == callers {
@@ -190,7 +193,7 @@ func TestResponseCacheWaiterCancellation(t *testing.T) {
 			c := cache.inflight["k"]
 			w := 0
 			if c != nil {
-				w = c.waiters
+				w = len(c.waiters)
 			}
 			cache.mu.Unlock()
 			if w == 2 {
@@ -236,5 +239,307 @@ func TestResponseCacheWaiterCancellation(t *testing.T) {
 			t.Fatalf("error = %v, want context.Canceled", err)
 		}
 		<-canceled
+	})
+}
+
+func TestResponseCacheAbandonedFetchDoesNotOverwriteReplacement(t *testing.T) {
+	t.Parallel()
+
+	t.Run("late completion from abandoned fetch preserves replacement cache entry", func(t *testing.T) {
+		t.Parallel()
+		cache := newResponseCache[string, string](5*time.Minute, 16)
+		startedA := make(chan struct{})
+		releaseA := make(chan struct{})
+
+		ctxA, cancelA := context.WithCancel(context.Background())
+		errA := make(chan error, 1)
+		go func() {
+			_, err := cache.getOrFetch(ctxA, "k", func(context.Context) (string, error) {
+				close(startedA)
+				<-releaseA
+				return "stale", nil
+			})
+			errA <- err
+		}()
+
+		<-startedA
+		cache.mu.Lock()
+		callA := cache.inflight["k"]
+		cache.mu.Unlock()
+		if callA == nil {
+			t.Fatal("expected callA to be inflight")
+		}
+
+		cancelA()
+		if err := <-errA; !errors.Is(err, context.Canceled) {
+			t.Fatalf("waiter A error = %v, want context.Canceled", err)
+		}
+
+		gotB, err := cache.getOrFetch(context.Background(), "k", func(context.Context) (string, error) {
+			return "fresh", nil
+		})
+		if err != nil || gotB != "fresh" {
+			t.Fatalf("waiter B = (%q, %v), want (fresh, nil)", gotB, err)
+		}
+
+		close(releaseA)
+		<-callA.done
+
+		gotC, err := cache.getOrFetch(context.Background(), "k", func(context.Context) (string, error) {
+			t.Fatal("unexpected cache miss after replacement populated entry")
+			return "unexpected", nil
+		})
+		if err != nil || gotC != "fresh" {
+			t.Fatalf("cached value = (%q, %v), want (fresh, nil)", gotC, err)
+		}
+	})
+
+	t.Run("late completion from abandoned fetch does not populate empty cache", func(t *testing.T) {
+		t.Parallel()
+		cache := newResponseCache[string, string](5*time.Minute, 16)
+		started := make(chan struct{})
+		release := make(chan struct{})
+
+		ctx, cancel := context.WithCancel(context.Background())
+		errCh := make(chan error, 1)
+		go func() {
+			_, err := cache.getOrFetch(ctx, "k", func(context.Context) (string, error) {
+				close(started)
+				<-release
+				return "stale", nil
+			})
+			errCh <- err
+		}()
+
+		<-started
+		cache.mu.Lock()
+		call := cache.inflight["k"]
+		cache.mu.Unlock()
+		if call == nil {
+			t.Fatal("expected call to be inflight")
+		}
+
+		cancel()
+		if err := <-errCh; !errors.Is(err, context.Canceled) {
+			t.Fatalf("waiter error = %v, want context.Canceled", err)
+		}
+
+		close(release)
+		<-call.done
+
+		if got := cache.len(); got != 0 {
+			t.Fatalf("cache.len() = %d, want 0 after abandoned fetch completed", got)
+		}
+	})
+}
+
+func TestCachedFetchProxyBackpressureDeadline(t *testing.T) {
+	t.Parallel()
+
+	t.Run("single waiter fails fast when Retry-After exceeds deadline", func(t *testing.T) {
+		t.Parallel()
+		server, gets := newBackpressureServer(t, "30", http.StatusServiceUnavailable)
+		c := NewClient(1000)
+		if err := c.SetProxyURL(server.URL); err != nil {
+			t.Fatal(err)
+		}
+
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		start := time.Now()
+		_, err := c.GetSeriesExtended(ctx, 81189)
+		if err == nil || !strings.Contains(err.Error(), "would exceed caller deadline") {
+			t.Fatalf("GetSeriesExtended err = %v, want caller deadline backpressure error", err)
+		}
+		if elapsed := time.Since(start); elapsed > time.Second {
+			t.Fatalf("GetSeriesExtended waited %v instead of failing fast", elapsed)
+		}
+		if got := gets.Load(); got != 1 {
+			t.Fatalf("GET attempts = %d, want 1", got)
+		}
+		if got := c.seriesExtendedCache.len(); got != 0 {
+			t.Fatalf("seriesExtendedCache.len() = %d, want 0", got)
+		}
+	})
+
+	t.Run("short-deadline waiter fails fast while coalesced longer-deadline waiter succeeds", func(t *testing.T) {
+		t.Parallel()
+		var gets atomic.Int32
+		firstStarted := make(chan struct{})
+		releaseFirst := make(chan struct{})
+
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.Method == http.MethodPost {
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = w.Write([]byte(`{"status":"success","data":{"token":"silo-metadata-proxy"}}`))
+				return
+			}
+			if gets.Add(1) == 1 {
+				close(firstStarted)
+				<-releaseFirst
+				w.Header().Set("Retry-After", "1")
+				w.WriteHeader(http.StatusServiceUnavailable)
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"status":"success","data":{"id":81189,"name":"Breaking Bad"}}`))
+		}))
+		t.Cleanup(server.Close)
+
+		c := NewClient(1000)
+		if err := c.SetProxyURL(server.URL); err != nil {
+			t.Fatal(err)
+		}
+
+		ctxShort, cancelShort := context.WithTimeout(context.Background(), 500*time.Millisecond)
+		defer cancelShort()
+		shortErr := make(chan error, 1)
+		shortElapsed := make(chan time.Duration, 1)
+		go func() {
+			start := time.Now()
+			_, err := c.GetSeriesExtended(ctxShort, 81189)
+			shortElapsed <- time.Since(start)
+			shortErr <- err
+		}()
+
+		<-firstStarted
+
+		ctxLong, cancelLong := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancelLong()
+		type result struct {
+			series *SeriesExtendedRecord
+			err    error
+		}
+		longRes := make(chan result, 1)
+		go func() {
+			s, err := c.GetSeriesExtended(ctxLong, 81189)
+			longRes <- result{series: s, err: err}
+		}()
+
+		for {
+			c.seriesExtendedCache.mu.Lock()
+			call := c.seriesExtendedCache.inflight[81189]
+			w := 0
+			if call != nil {
+				w = len(call.waiters)
+			}
+			c.seriesExtendedCache.mu.Unlock()
+			if w == 2 {
+				break
+			}
+			time.Sleep(time.Millisecond)
+		}
+
+		close(releaseFirst)
+
+		err := <-shortErr
+		elapsed := <-shortElapsed
+		if err == nil || !strings.Contains(err.Error(), "would exceed caller deadline") {
+			t.Fatalf("short waiter err = %v, want caller deadline backpressure error", err)
+		}
+		if elapsed >= 450*time.Millisecond {
+			t.Fatalf("short waiter took %v, expected immediate failure on Retry-After", elapsed)
+		}
+
+		res := <-longRes
+		if res.err != nil {
+			t.Fatalf("long waiter err = %v, want nil", res.err)
+		}
+		if res.series == nil || res.series.Name != "Breaking Bad" {
+			t.Fatalf("long waiter series = %+v, want Breaking Bad", res.series)
+		}
+		if got := gets.Load(); got != 2 {
+			t.Fatalf("GET attempts = %d, want 2", got)
+		}
+		if got := c.seriesExtendedCache.len(); got != 1 {
+			t.Fatalf("seriesExtendedCache.len() = %d, want 1", got)
+		}
+	})
+
+	t.Run("waiter joining mid-backoff with shorter deadline fails fast", func(t *testing.T) {
+		t.Parallel()
+		server, gets := newBackpressureServer(t, "1", http.StatusServiceUnavailable)
+		c := NewClient(1000)
+		if err := c.SetProxyURL(server.URL); err != nil {
+			t.Fatal(err)
+		}
+
+		ctxLong, cancelLong := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancelLong()
+		longErr := make(chan error, 1)
+		go func() {
+			_, err := c.GetSeriesExtended(ctxLong, 81189)
+			longErr <- err
+		}()
+
+		for {
+			c.seriesExtendedCache.mu.Lock()
+			call := c.seriesExtendedCache.inflight[81189]
+			waiting := call != nil && !call.waitUntil.IsZero()
+			c.seriesExtendedCache.mu.Unlock()
+			if waiting {
+				break
+			}
+			time.Sleep(time.Millisecond)
+		}
+
+		ctxShort, cancelShort := context.WithTimeout(context.Background(), 200*time.Millisecond)
+		defer cancelShort()
+		start := time.Now()
+		_, err := c.GetSeriesExtended(ctxShort, 81189)
+		if err == nil || !strings.Contains(err.Error(), "would exceed caller deadline") {
+			t.Fatalf("joining short waiter err = %v, want caller deadline backpressure error", err)
+		}
+		if elapsed := time.Since(start); elapsed >= 150*time.Millisecond {
+			t.Fatalf("joining short waiter waited %v instead of failing fast", elapsed)
+		}
+
+		if err := <-longErr; err != nil {
+			t.Fatalf("long waiter err = %v, want nil", err)
+		}
+		if got := gets.Load(); got != 2 {
+			t.Fatalf("GET attempts = %d, want 2", got)
+		}
+	})
+
+	t.Run("coalesced rate-limiter wait fails fast when delay exceeds deadline", func(t *testing.T) {
+		t.Parallel()
+		var gets atomic.Int32
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			if r.Method == http.MethodPost {
+				_, _ = w.Write([]byte(`{"status":"success","data":{"token":"tok"}}`))
+				return
+			}
+			gets.Add(1)
+			_, _ = w.Write([]byte(`{"status":"success","data":{"id":550,"name":"Test Movie"}}`))
+		}))
+		t.Cleanup(server.Close)
+
+		c := NewClient(1000)
+		c.SetBaseURL(server.URL)
+		// Pre-authenticate so the rate limiter is exercised on the GET request.
+		if err := c.authenticate(context.Background()); err != nil {
+			t.Fatalf("authenticate: %v", err)
+		}
+		c.limiter = rate.NewLimiter(rate.Every(10*time.Second), 1)
+		// Drain the single burst token so the next request requires ~10s wait.
+		if !c.limiter.Allow() {
+			t.Fatal("expected initial limiter token")
+		}
+
+		ctx, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
+		defer cancel()
+		start := time.Now()
+		_, err := c.GetMovieExtended(ctx, 550)
+		if err == nil || !strings.Contains(err.Error(), "would exceed context deadline") {
+			t.Fatalf("GetMovieExtended err = %v, want rate limiter deadline error", err)
+		}
+		if elapsed := time.Since(start); elapsed >= 250*time.Millisecond {
+			t.Fatalf("GetMovieExtended waited %v instead of failing fast", elapsed)
+		}
+		if got := gets.Load(); got != 0 {
+			t.Fatalf("GET attempts = %d, want 0", got)
+		}
 	})
 }
