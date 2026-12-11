@@ -292,37 +292,34 @@ func (p *Provider) getMovieMetadata(ctx context.Context, id int, lang string) (*
 		return nil, err
 	}
 
-	title := tvdbTitle{movie.Name, movie.OriginalLanguage}
-	overview, overviewLanguage := findTranslationOverview(movie.Translations, lang)
-	if lang != "" && !title.matches(lang) {
-		title.selectEmbedded(movie.Translations, lang)
-		if !title.matches(lang) || overview == "" {
-			translated, language, err := title.fetchTranslation(ctx, id, lang, p.client.GetMovieTranslation)
-			if err != nil {
+	title := tvdbText{movie.Name, movie.OriginalLanguage}
+	overview := findTranslationOverview(movie.Translations, lang)
+	if lang != "" && (!title.matches(lang) || overview.missesRegion(lang)) {
+		title.selectEmbeddedTitle(movie.Translations, lang)
+		if !title.matches(lang) || overview.value == "" || overview.missesRegion(lang) {
+			if err := title.fetchTranslation(ctx, id, lang, &overview, p.client.GetMovieTranslation); err != nil {
 				slog.Warn("tvdb: movie translation fetch failed", "movie_id", id, "lang", lang, "error", err)
-			} else if translated != "" && overview == "" {
-				overview, overviewLanguage = translated, language
 			}
 		}
 	}
-	if lang == "" && strings.TrimSpace(title.name) == "" {
-		title.name, title.language = defaultMovieTitle(movie.Translations)
+	if lang == "" && strings.TrimSpace(title.value) == "" {
+		title.value, title.language = defaultMovieTitle(movie.Translations)
 	}
-	if strings.TrimSpace(title.name) == "" {
+	if strings.TrimSpace(title.value) == "" {
 		return nil, fmt.Errorf("tvdb: missing title for movie %d", id)
 	}
 
 	result := &metadata.MetadataResult{
 		HasMetadata:          true,
-		Title:                title.name,
+		Title:                title.value,
 		OriginalTitle:        movie.Name,
 		OriginalLanguage:     toLang1(movie.OriginalLanguage),
-		TitleAliases:         extendedAliases(title.name, movie.Name, movie.OriginalLanguage, movie.Aliases, movie.Translations),
+		TitleAliases:         extendedAliases(title.value, movie.Name, movie.OriginalLanguage, movie.Aliases, movie.Translations),
 		TitleAliasesComplete: true,
 		TitleLanguage:        title.baseLanguage(),
 		TitleIsFallback:      lang != "" && !title.matches(lang),
-		Overview:             overview,
-		OverviewLanguage:     textLanguage(lang, overviewLanguage, overview),
+		Overview:             overview.value,
+		OverviewLanguage:     textLanguage(lang, overview.baseLanguage(), overview.value),
 		Runtime:              movie.Runtime,
 		Year:                 extractYear(movie.Year),
 		ContentRating:        findContentRating(movie.ContentRatings),
@@ -367,35 +364,36 @@ func (p *Provider) getSeriesMetadata(ctx context.Context, id int, lang string) (
 		}
 	}
 
-	title := tvdbTitle{series.Name, series.OriginalLanguage}
+	title := tvdbText{series.Name, series.OriginalLanguage}
 	// The base record's overview is in the series' original language.
-	overview, overviewLanguage := series.Overview, series.OriginalLanguage
-	if lang != "" && !title.matches(lang) {
-		title.selectEmbedded(series.Translations, lang)
-		if ov, ovLanguage := findTranslationOverview(series.Translations, lang); ov != "" {
-			overview, overviewLanguage = ov, ovLanguage
+	overview := tvdbText{series.Overview, series.OriginalLanguage}
+	if strings.TrimSpace(overview.value) == "" {
+		overview.value = ""
+	}
+	if lang != "" && (!title.matches(lang) || overview.missesRegion(lang)) {
+		title.selectEmbeddedTitle(series.Translations, lang)
+		embedded := findTranslationOverview(series.Translations, lang)
+		if embedded.value != "" && (!overview.sameLanguage(lang) || embedded.matches(lang)) {
+			overview = embedded
 		}
-		if !title.matches(lang) || overview == series.Overview {
-			translated, language, err := title.fetchTranslation(ctx, id, lang, p.client.GetSeriesTranslation)
-			if err != nil {
+		if !title.matches(lang) || overview.missesRegion(lang) || (embedded.value == "" && !overview.matches(lang)) {
+			if err := title.fetchTranslation(ctx, id, lang, &overview, p.client.GetSeriesTranslation); err != nil {
 				slog.Warn("tvdb: series translation fetch failed", "series_id", id, "lang", lang, "error", err)
-			} else if translated != "" && overview == series.Overview {
-				overview, overviewLanguage = translated, language
 			}
 		}
 	}
 
 	result := &metadata.MetadataResult{
 		HasMetadata:          true,
-		Title:                title.name,
+		Title:                title.value,
 		OriginalTitle:        series.Name,
 		OriginalLanguage:     toLang1(series.OriginalLanguage),
-		TitleAliases:         extendedAliases(title.name, series.Name, series.OriginalLanguage, series.Aliases, series.Translations),
+		TitleAliases:         extendedAliases(title.value, series.Name, series.OriginalLanguage, series.Aliases, series.Translations),
 		TitleAliasesComplete: true,
 		TitleLanguage:        title.baseLanguage(),
 		TitleIsFallback:      lang != "" && !title.matches(lang),
-		Overview:             overview,
-		OverviewLanguage:     textLanguage(lang, overviewLanguage, overview),
+		Overview:             overview.value,
+		OverviewLanguage:     textLanguage(lang, overview.baseLanguage(), overview.value),
 		Year:                 extractYear(series.Year),
 		ContentRating:        findContentRating(series.ContentRatings),
 		SeasonCount:          officialCount,
@@ -794,59 +792,70 @@ func defaultMovieTitle(td *TranslationData) (name, language string) {
 
 // Keep TVDB's language code until selection is complete. The host's ISO 639-1
 // code alone cannot distinguish pt from por or zhtw from zho.
-type tvdbTitle struct {
-	name, language string
+type tvdbText struct {
+	value, language string
 }
 
-// A regional endpoint can be missing even when the base endpoint has a
-// title. Try the latter only on a 404 when no same-language name is in hand.
-func (t *tvdbTitle) fetchTranslation(
-	ctx context.Context, id int, lang string,
+// A regional 404 can leave either field missing. Only ask the base endpoint
+// for a fallback if a title or overview in the same language is still needed.
+func (title *tvdbText) fetchTranslation(
+	ctx context.Context, id int, lang string, overview *tvdbText,
 	fetch func(context.Context, int, string) (*TranslationRecord, error),
-) (overview, language string, err error) {
+) error {
 	code := tvdbRegionalLanguage(lang)
 	base := toLang3(lang)
 	if code == "" {
 		code = base
 	}
 	tr, err := fetch(ctx, id, code)
-	if errors.Is(err, errTVDBNotFound) && code != base && !t.sameLanguage(lang) {
+	if errors.Is(err, errTVDBNotFound) && code != base && (!title.sameLanguage(lang) || !overview.sameLanguage(lang)) {
 		code = base
 		tr, err = fetch(ctx, id, code)
 	}
 	if err != nil || tr == nil {
-		return "", "", err
+		return err
 	}
-	t.consider(lang, tr.Name, tr.Language)
-	if tr.Language != "" {
-		code = tr.Language
+	title.consider(lang, tr.Name, tr.Language)
+	if strings.TrimSpace(tr.Overview) != "" {
+		if strings.TrimSpace(tr.Language) != "" {
+			code = tr.Language
+		}
+		if strings.TrimSpace(overview.value) == "" {
+			*overview = tvdbText{tr.Overview, code}
+		} else {
+			overview.consider(lang, tr.Overview, code)
+		}
 	}
-	return tr.Overview, code, nil
+	return nil
 }
 
-func (t tvdbTitle) baseLanguage() string {
+func (t tvdbText) baseLanguage() string {
 	if strings.EqualFold(strings.TrimSpace(t.language), "zhtw") {
 		return "zh"
 	}
 	return toLang1(t.language)
 }
 
-func (t tvdbTitle) sameLanguage(lang string) bool {
-	return strings.TrimSpace(t.name) != "" && languageMatches(lang, t.baseLanguage())
+func (t tvdbText) sameLanguage(lang string) bool {
+	return strings.TrimSpace(t.value) != "" && languageMatches(lang, t.baseLanguage())
 }
 
-func (t tvdbTitle) matches(lang string) bool {
+func (t tvdbText) matches(lang string) bool {
 	if regional := tvdbRegionalLanguage(lang); regional != "" {
-		return strings.TrimSpace(t.name) != "" &&
+		return strings.TrimSpace(t.value) != "" &&
 			(strings.EqualFold(strings.TrimSpace(t.language), regional) || tvdbRegionalLanguage(t.language) == regional)
 	}
 	return t.sameLanguage(lang)
 }
 
-// Keep a title in another region of the same language as a fallback, but
+func (t tvdbText) missesRegion(lang string) bool {
+	return tvdbRegionalLanguage(lang) != "" && !t.matches(lang)
+}
+
+// Keep text in another region of the same language as a fallback, but
 // let the dedicated endpoint supply the requested variant when available.
-func (t *tvdbTitle) consider(lang, name, language string) {
-	candidate := tvdbTitle{name, language}
+func (t *tvdbText) consider(lang, value, language string) {
+	candidate := tvdbText{value, language}
 	if !candidate.sameLanguage(lang) || t.matches(lang) {
 		return
 	}
@@ -855,7 +864,7 @@ func (t *tvdbTitle) consider(lang, name, language string) {
 	}
 }
 
-func (t *tvdbTitle) selectEmbedded(td *TranslationData, lang string) {
+func (t *tvdbText) selectEmbeddedTitle(td *TranslationData, lang string) {
 	if td == nil {
 		return
 	}
@@ -870,29 +879,38 @@ func (t *tvdbTitle) selectEmbedded(td *TranslationData, lang string) {
 	}
 }
 
-// findTranslationOverview selects an overview translation matching the
-// requested language and returns it with its TVDB language. Fallback order:
-// requested → primary → first non-empty.
-func findTranslationOverview(td *TranslationData, lang string) (string, string) {
+// Prefer the requested region, then the same language, then the primary or
+// first nonempty overview.
+func findTranslationOverview(td *TranslationData, lang string) tvdbText {
 	if td == nil {
-		return "", ""
+		return tvdbText{}
 	}
-	for _, t := range td.OverviewTranslations {
-		if t.Overview != "" && languageMatches(lang, t.Language) {
-			return t.Overview, t.Language
+	var same, primary, first tvdbText
+	for _, tr := range td.OverviewTranslations {
+		if strings.TrimSpace(tr.Overview) == "" {
+			continue
+		}
+		candidate := tvdbText{tr.Overview, tr.Language}
+		if candidate.matches(lang) {
+			return candidate
+		}
+		if same.value == "" && candidate.sameLanguage(lang) {
+			same = candidate
+		}
+		if primary.value == "" && tr.IsPrimary {
+			primary = candidate
+		}
+		if first.value == "" {
+			first = candidate
 		}
 	}
-	for _, t := range td.OverviewTranslations {
-		if t.IsPrimary && t.Overview != "" {
-			return t.Overview, t.Language
-		}
+	if same.value != "" {
+		return same
 	}
-	for _, t := range td.OverviewTranslations {
-		if t.Overview != "" {
-			return t.Overview, t.Language
-		}
+	if primary.value != "" {
+		return primary
 	}
-	return "", ""
+	return first
 }
 
 func findContentRating(ratings []ContentRating) string {

@@ -1701,6 +1701,8 @@ func TestGetMetadata_UsesTranslationNameNotAlias(t *testing.T) {
 		language         string
 		originalLanguage string
 		translations     []map[string]any
+		overviews        []map[string]any
+		wantOverview     string
 		endpoint         map[string]any // the dedicated translation record; nil answers 404
 		endpointCode     string
 		baseEndpoint     map[string]any
@@ -1734,6 +1736,37 @@ func TestGetMetadata_UsesTranslationNameNotAlias(t *testing.T) {
 			translations: []map[string]any{english}, endpoint: english, wantLanguage: "es", wantFallback: true,
 		},
 		{
+			name: "movie with native title and Portugal overview gets Brazilian overview", contentType: "movie", language: "pt-BR", originalLanguage: "pt",
+			overviews:    []map[string]any{{"language": "por", "overview": "Portugal"}},
+			endpointCode: "pt", endpoint: map[string]any{"language": "pt", "name": "Replacement", "overview": "Brazil"},
+			wantLanguage: "pt", wantOverview: "Brazil",
+		},
+		{
+			name: "series gets Traditional overview despite embedded Simplified overview", contentType: "series", language: "zh-Hant", originalLanguage: "eng",
+			translations: []map[string]any{{"language": "zhtw", "name": "六人行"}},
+			overviews:    []map[string]any{{"language": "zho", "overview": "Simplified"}},
+			endpointCode: "zhtw", endpoint: map[string]any{"language": "zhtw", "overview": "Traditional"},
+			wantTitle: "六人行", wantLanguage: "zh", wantOverview: "Traditional",
+		},
+		{
+			name: "movie with Brazilian title still needs base overview after 404", contentType: "movie", language: "pt-BR", originalLanguage: "eng",
+			translations: []map[string]any{brazil}, overviews: []map[string]any{{"language": "pt", "overview": "   "}},
+			endpointCode: "pt", baseEndpoint: map[string]any{"language": "por", "name": "Other", "overview": "Portugal"},
+			wantTitle: "Uma Família da Pesada", wantLanguage: "pt", wantOverview: "Portugal",
+		},
+		{
+			name: "series keeps fallback title and gets base overview after 404", contentType: "series", language: "pt-BR", originalLanguage: "eng",
+			translations: []map[string]any{portugal}, endpointCode: "pt",
+			baseEndpoint: map[string]any{"language": "por", "overview": "Portugal"},
+			wantLanguage: "pt", wantFallback: true, wantOverview: "Portugal",
+		},
+		{
+			name: "blank endpoint overview preserves embedded fallback", contentType: "movie", language: "pt-BR", originalLanguage: "eng",
+			overviews:    []map[string]any{{"language": "por", "overview": "Portugal"}},
+			endpointCode: "pt", endpoint: map[string]any{"language": "pt", "name": "Brazil", "overview": "  "},
+			wantTitle: "Brazil", wantLanguage: "pt", wantOverview: "Portugal",
+		},
+		{
 			name: "Brazilian endpoint beats embedded Portugal title", contentType: "movie", language: "pt-BR", originalLanguage: "eng",
 			translations: []map[string]any{portugal}, endpointCode: "pt", endpoint: brazil,
 			wantTitle: "Uma Família da Pesada", wantLanguage: "pt",
@@ -1750,7 +1783,8 @@ func TestGetMetadata_UsesTranslationNameNotAlias(t *testing.T) {
 		{
 			name: "embedded Portugal title survives absent Brazilian translation", contentType: "series", language: "pt-BR", originalLanguage: "eng",
 			translations: []map[string]any{{"language": "por", "name": "Amigos"}}, endpointCode: "pt",
-			wantTitle: "Amigos", wantLanguage: "pt", wantFallback: true,
+			overviews: []map[string]any{{"language": "por", "overview": "Portugal"}},
+			wantTitle: "Amigos", wantLanguage: "pt", wantFallback: true, wantOverview: "Portugal",
 		},
 		{
 			name: "Traditional Chinese endpoint beats Simplified original", contentType: "movie", language: "zh-Hant-CN", originalLanguage: "zho",
@@ -1765,6 +1799,7 @@ func TestGetMetadata_UsesTranslationNameNotAlias(t *testing.T) {
 			// TVDB's "por" is Portuguese as used in Portugal and "pt" is Brazilian.
 			name: "Brazilian Portuguese", endpointCode: "pt", contentType: "series", language: "pt-BR", originalLanguage: "eng",
 			translations: []map[string]any{english, portugal, brazil}, wantTitle: "Uma Família da Pesada", wantLanguage: "pt",
+			overviews: []map[string]any{{"language": "por", "overview": "Portugal"}, {"language": "pt", "overview": "Brazil"}}, wantOverview: "Brazil",
 		},
 		{
 			name: "Portuguese as used in Portugal", contentType: "series", language: "pt-PT", originalLanguage: "eng",
@@ -1774,7 +1809,8 @@ func TestGetMetadata_UsesTranslationNameNotAlias(t *testing.T) {
 			// The script subtag picks TVDB's Traditional Chinese ("zhtw") over Simplified ("zho").
 			name: "Traditional Chinese with a region", endpointCode: "zhtw", contentType: "series", language: "zh-Hant-TW", originalLanguage: "eng",
 			translations: []map[string]any{english, {"language": "zho", "name": "老友记"}, {"language": "zhtw", "name": "六人行"}},
-			wantTitle:    "六人行", wantLanguage: "zh",
+			overviews:    []map[string]any{{"language": "zho", "overview": "Simplified"}, {"language": "zhtw", "overview": "Traditional"}},
+			wantTitle:    "六人行", wantLanguage: "zh", wantOverview: "Traditional",
 		},
 	}
 	for _, tt := range tests {
@@ -1800,7 +1836,7 @@ func TestGetMetadata_UsesTranslationNameNotAlias(t *testing.T) {
 						"data": map[string]any{
 							"id": 100, "name": "Friends", "overview": "Original overview",
 							"originalLanguage": tt.originalLanguage, "year": "1994",
-							"translations": map[string]any{"nameTranslations": tt.translations},
+							"translations": map[string]any{"nameTranslations": tt.translations, "overviewTranslations": tt.overviews},
 						},
 					})
 				case r.Method == http.MethodGet && r.URL.Path == base+"/translations/"+endpointCode:
@@ -1827,6 +1863,9 @@ func TestGetMetadata_UsesTranslationNameNotAlias(t *testing.T) {
 			})
 			if err != nil {
 				t.Fatalf("GetMetadata() error = %v", err)
+			}
+			if tt.wantOverview != "" && (result.Overview != tt.wantOverview || result.OverviewLanguage != "") {
+				t.Errorf("overview = %q (%q), want %q in requested language", result.Overview, result.OverviewLanguage, tt.wantOverview)
 			}
 			wantTitle := tt.wantTitle
 			if wantTitle == "" {
