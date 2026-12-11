@@ -34,13 +34,18 @@ const (
 	// the same season index, so a short TTL lets one series refresh share a single
 	// extended-series fetch while keeping the data fresh.
 	seriesExtendedCacheTTL = 5 * time.Minute
+	// movieExtendedCacheTTL bounds how long an extended movie record is reused
+	// across Search, GetMetadata, and GetImages during one scan pass.
+	movieExtendedCacheTTL = 5 * time.Minute
 	// maxEpisodePages caps pagination of the bulk episodes endpoint (500/page)
 	// so a malformed paging response cannot spin forever.
 	maxEpisodePages = 100
-	// episodesCacheMaxEntries triggers an opportunistic purge of expired entries
-	// so the cache cannot grow without bound during a long refresh run.
+	// Cache entry caps bound memory use during long refresh runs.
 	episodesCacheMaxEntries       = 512
 	seriesExtendedCacheMaxEntries = 512
+	movieExtendedCacheMaxEntries  = 2048
+	httpMaxIdleConns              = 128
+	httpMaxIdlePerHost            = 64
 )
 
 // proxyPathPrefix is where the Silo metadata proxy mounts the TVDB v4 surface.
@@ -73,11 +78,9 @@ type Client struct {
 	// Retry-After responses in total.
 	proxyBackpressureBudget time.Duration
 
-	episodesCacheMu sync.Mutex
-	episodesCache   map[string]episodesCacheEntry
-
-	seriesExtendedCacheMu sync.Mutex
-	seriesExtendedCache   map[int]seriesExtendedCacheEntry
+	episodesCache       *responseCache[string, *seriesEpisodes]
+	seriesExtendedCache *responseCache[int, *SeriesExtendedRecord]
+	movieExtendedCache  *responseCache[int, *MovieExtendedRecord]
 }
 
 // seriesEpisodes is the assembled (all-pages) result of the bulk episodes
@@ -87,14 +90,14 @@ type seriesEpisodes struct {
 	episodes []EpisodeBaseRecord
 }
 
-type episodesCacheEntry struct {
-	data      *seriesEpisodes
-	fetchedAt time.Time
-}
-
-type seriesExtendedCacheEntry struct {
-	data      *SeriesExtendedRecord
-	fetchedAt time.Time
+func newHTTPClient() *http.Client {
+	transport := http.DefaultTransport.(*http.Transport).Clone()
+	transport.MaxIdleConns = httpMaxIdleConns
+	transport.MaxIdleConnsPerHost = httpMaxIdlePerHost
+	return &http.Client{
+		Timeout:   30 * time.Second,
+		Transport: transport,
+	}
 }
 
 // NewClient creates a TVDB API client with the given rate limit (requests per
@@ -104,13 +107,14 @@ func NewClient(rateLimit int) *Client {
 		rateLimit = 50
 	}
 	return &Client{
-		httpClient:              &http.Client{Timeout: 30 * time.Second},
+		httpClient:              newHTTPClient(),
 		apiKey:                  defaultAPIKey,
 		baseURL:                 defaultBaseURL,
 		limiter:                 rate.NewLimiter(rate.Limit(rateLimit), rateLimit),
 		proxyBackpressureBudget: defaultProxyBackpressureBudget,
-		episodesCache:           make(map[string]episodesCacheEntry),
-		seriesExtendedCache:     make(map[int]seriesExtendedCacheEntry),
+		episodesCache:           newResponseCache[string, *seriesEpisodes](episodesCacheTTL, episodesCacheMaxEntries),
+		seriesExtendedCache:     newResponseCache[int, *SeriesExtendedRecord](seriesExtendedCacheTTL, seriesExtendedCacheMaxEntries),
+		movieExtendedCache:      newResponseCache[int, *MovieExtendedRecord](movieExtendedCacheTTL, movieExtendedCacheMaxEntries),
 	}
 }
 
@@ -171,13 +175,9 @@ func (c *Client) setTransport(baseURL string, proxyMode bool) {
 	c.token = ""
 	c.tokenMu.Unlock()
 
-	c.episodesCacheMu.Lock()
-	clear(c.episodesCache)
-	c.episodesCacheMu.Unlock()
-
-	c.seriesExtendedCacheMu.Lock()
-	clear(c.seriesExtendedCache)
-	c.seriesExtendedCacheMu.Unlock()
+	c.episodesCache.clear()
+	c.seriesExtendedCache.clear()
+	c.movieExtendedCache.clear()
 }
 
 // ---------------------------------------------------------------------------
@@ -480,51 +480,27 @@ func (c *Client) GetPersonExtended(ctx context.Context, id int) (*PeopleExtended
 // GetSeriesExtended fetches the extended record for a series, including
 // translations (needed to resolve preferred-language titles and overviews).
 func (c *Client) GetSeriesExtended(ctx context.Context, id int) (*SeriesExtendedRecord, error) {
-	if cached, ok := c.lookupSeriesExtendedCache(id); ok {
-		return cached, nil
-	}
-
-	path := fmt.Sprintf("/series/%d/extended?meta=translations", id)
-	var resp apiResponse[SeriesExtendedRecord]
-	if err := c.doGet(ctx, path, &resp); err != nil {
-		return nil, err
-	}
-	c.storeSeriesExtendedCache(id, &resp.Data)
-	return &resp.Data, nil
-}
-
-func (c *Client) lookupSeriesExtendedCache(id int) (*SeriesExtendedRecord, bool) {
-	c.seriesExtendedCacheMu.Lock()
-	defer c.seriesExtendedCacheMu.Unlock()
-	entry, ok := c.seriesExtendedCache[id]
-	if !ok || time.Since(entry.fetchedAt) > seriesExtendedCacheTTL {
-		return nil, false
-	}
-	return entry.data, true
-}
-
-func (c *Client) storeSeriesExtendedCache(id int, data *SeriesExtendedRecord) {
-	c.seriesExtendedCacheMu.Lock()
-	defer c.seriesExtendedCacheMu.Unlock()
-	if len(c.seriesExtendedCache) >= seriesExtendedCacheMaxEntries {
-		for cachedID, entry := range c.seriesExtendedCache {
-			if time.Since(entry.fetchedAt) > seriesExtendedCacheTTL {
-				delete(c.seriesExtendedCache, cachedID)
-			}
+	return c.seriesExtendedCache.getOrFetch(ctx, id, func(fetchCtx context.Context) (*SeriesExtendedRecord, error) {
+		path := fmt.Sprintf("/series/%d/extended?meta=translations", id)
+		var resp apiResponse[SeriesExtendedRecord]
+		if err := c.doGet(fetchCtx, path, &resp); err != nil {
+			return nil, err
 		}
-	}
-	c.seriesExtendedCache[id] = seriesExtendedCacheEntry{data: data, fetchedAt: time.Now()}
+		return &resp.Data, nil
+	})
 }
 
 // GetMovieExtended fetches the extended record for a movie, including
 // translations (needed because movie records don't have an inline overview).
 func (c *Client) GetMovieExtended(ctx context.Context, id int) (*MovieExtendedRecord, error) {
-	path := fmt.Sprintf("/movies/%d/extended?meta=translations", id)
-	var resp apiResponse[MovieExtendedRecord]
-	if err := c.doGet(ctx, path, &resp); err != nil {
-		return nil, err
-	}
-	return &resp.Data, nil
+	return c.movieExtendedCache.getOrFetch(ctx, id, func(fetchCtx context.Context) (*MovieExtendedRecord, error) {
+		path := fmt.Sprintf("/movies/%d/extended?meta=translations", id)
+		var resp apiResponse[MovieExtendedRecord]
+		if err := c.doGet(fetchCtx, path, &resp); err != nil {
+			return nil, err
+		}
+		return &resp.Data, nil
+	})
 }
 
 // GetSeasonExtended fetches the extended record for a season including
@@ -608,55 +584,24 @@ func (c *Client) GetSeriesEpisodes(ctx context.Context, id int, seasonType, lang
 // translations is not re-fetched per season (negative caching).
 func (c *Client) getAllSeriesEpisodes(ctx context.Context, id int, seasonType, lang3 string) (*seriesEpisodes, error) {
 	key := fmt.Sprintf("%d|%s|%s", id, seasonType, lang3)
-	if cached, ok := c.lookupEpisodesCache(key); ok {
-		return cached, nil
-	}
-
-	var (
-		series   SeriesBaseRecord
-		episodes []EpisodeBaseRecord
-	)
-	for page := 0; page < maxEpisodePages; page++ {
-		data, lnks, err := c.GetSeriesEpisodes(ctx, id, seasonType, lang3, page)
-		if err != nil {
-			return nil, err
-		}
-		if page == 0 {
-			series = data.Series
-		}
-		episodes = append(episodes, data.Episodes...)
-		if len(data.Episodes) == 0 || lnks == nil || lnks.Next == nil || *lnks.Next == "" {
-			break
-		}
-	}
-
-	result := &seriesEpisodes{series: series, episodes: episodes}
-	c.storeEpisodesCache(key, result)
-	return result, nil
-}
-
-// lookupEpisodesCache returns a cached entry if present and not expired.
-func (c *Client) lookupEpisodesCache(key string) (*seriesEpisodes, bool) {
-	c.episodesCacheMu.Lock()
-	defer c.episodesCacheMu.Unlock()
-	entry, ok := c.episodesCache[key]
-	if !ok || time.Since(entry.fetchedAt) > episodesCacheTTL {
-		return nil, false
-	}
-	return entry.data, true
-}
-
-// storeEpisodesCache records a result, opportunistically purging expired entries
-// when the cache grows large.
-func (c *Client) storeEpisodesCache(key string, data *seriesEpisodes) {
-	c.episodesCacheMu.Lock()
-	defer c.episodesCacheMu.Unlock()
-	if len(c.episodesCache) >= episodesCacheMaxEntries {
-		for k, e := range c.episodesCache {
-			if time.Since(e.fetchedAt) > episodesCacheTTL {
-				delete(c.episodesCache, k)
+	return c.episodesCache.getOrFetch(ctx, key, func(fetchCtx context.Context) (*seriesEpisodes, error) {
+		var (
+			series   SeriesBaseRecord
+			episodes []EpisodeBaseRecord
+		)
+		for page := 0; page < maxEpisodePages; page++ {
+			data, lnks, err := c.GetSeriesEpisodes(fetchCtx, id, seasonType, lang3, page)
+			if err != nil {
+				return nil, err
+			}
+			if page == 0 {
+				series = data.Series
+			}
+			episodes = append(episodes, data.Episodes...)
+			if len(data.Episodes) == 0 || lnks == nil || lnks.Next == nil || *lnks.Next == "" {
+				break
 			}
 		}
-	}
-	c.episodesCache[key] = episodesCacheEntry{data: data, fetchedAt: time.Now()}
+		return &seriesEpisodes{series: series, episodes: episodes}, nil
+	})
 }
