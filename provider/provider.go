@@ -294,9 +294,9 @@ func (p *Provider) getMovieMetadata(ctx context.Context, id int, lang string) (*
 
 	title := tvdbText{movie.Name, movie.OriginalLanguage}
 	overview := findTranslationOverview(movie.Translations, lang)
-	if lang != "" && (!title.matches(lang) || overview.missesRegion(lang)) {
+	if lang != "" && (!title.matches(lang) || overview.needsLookup(lang)) {
 		title.selectEmbeddedTitle(movie.Translations, lang)
-		if !title.matches(lang) || overview.value == "" || overview.missesRegion(lang) {
+		if !title.matches(lang) || !overview.matches(lang) {
 			if err := title.fetchTranslation(ctx, id, lang, &overview, p.client.GetMovieTranslation); err != nil {
 				slog.Warn("tvdb: movie translation fetch failed", "movie_id", id, "lang", lang, "error", err)
 			}
@@ -370,13 +370,13 @@ func (p *Provider) getSeriesMetadata(ctx context.Context, id int, lang string) (
 	if strings.TrimSpace(overview.value) == "" {
 		overview.value = ""
 	}
-	if lang != "" && (!title.matches(lang) || overview.missesRegion(lang)) {
+	if lang != "" && (!title.matches(lang) || overview.needsLookup(lang)) {
 		title.selectEmbeddedTitle(series.Translations, lang)
 		embedded := findTranslationOverview(series.Translations, lang)
 		if embedded.value != "" && (!overview.sameLanguage(lang) || embedded.matches(lang)) {
 			overview = embedded
 		}
-		if !title.matches(lang) || overview.missesRegion(lang) || (embedded.value == "" && !overview.matches(lang)) {
+		if !title.matches(lang) || !overview.matches(lang) {
 			if err := title.fetchTranslation(ctx, id, lang, &overview, p.client.GetSeriesTranslation); err != nil {
 				slog.Warn("tvdb: series translation fetch failed", "series_id", id, "lang", lang, "error", err)
 			}
@@ -820,7 +820,9 @@ func (title *tvdbText) fetchTranslation(
 		if strings.TrimSpace(tr.Language) != "" {
 			code = tr.Language
 		}
-		if strings.TrimSpace(overview.value) == "" {
+		// An unsupported request can route to English. Keep that fallback
+		// with its actual language unless we already have the requested one.
+		if !overview.sameLanguage(lang) {
 			*overview = tvdbText{tr.Overview, code}
 		} else {
 			overview.consider(lang, tr.Overview, code)
@@ -848,8 +850,10 @@ func (t tvdbText) matches(lang string) bool {
 	return t.sameLanguage(lang)
 }
 
-func (t tvdbText) missesRegion(lang string) bool {
-	return tvdbRegionalLanguage(lang) != "" && !t.matches(lang)
+// For native titles, check a foreign overview or an explicit regional
+// preference without adding an extra request for every missing overview.
+func (t tvdbText) needsLookup(lang string) bool {
+	return (t.value != "" || tvdbRegionalLanguage(lang) != "") && !t.matches(lang)
 }
 
 // Keep text in another region of the same language as a fallback, but

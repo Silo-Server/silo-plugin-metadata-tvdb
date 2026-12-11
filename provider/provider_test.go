@@ -1703,6 +1703,7 @@ func TestGetMetadata_UsesTranslationNameNotAlias(t *testing.T) {
 		translations     []map[string]any
 		overviews        []map[string]any
 		wantOverview     string
+		wantOverviewLang string
 		endpoint         map[string]any // the dedicated translation record; nil answers 404
 		endpointCode     string
 		baseEndpoint     map[string]any
@@ -1733,7 +1734,26 @@ func TestGetMetadata_UsesTranslationNameNotAlias(t *testing.T) {
 		{
 			// toLang3 has no code for Catalan and asks for English instead.
 			name: "endpoint answers in another language", contentType: "series", language: "ca", originalLanguage: "spa",
-			translations: []map[string]any{english}, endpoint: english, wantLanguage: "es", wantFallback: true,
+			translations: []map[string]any{english}, endpoint: map[string]any{"language": "eng", "name": "English", "overview": "English overview"},
+			wantLanguage: "es", wantFallback: true, wantOverview: "English overview", wantOverviewLang: "en",
+		},
+		{
+			name: "English fallback cannot displace Catalan overview", contentType: "movie", language: "ca", originalLanguage: "spa",
+			overviews:    []map[string]any{{"language": "ca", "overview": "Catalan overview"}},
+			endpoint:     map[string]any{"language": "eng", "overview": "English overview"},
+			wantLanguage: "es", wantFallback: true, wantOverview: "Catalan overview",
+		},
+		{
+			name: "translated title still needs French overview", contentType: "movie", language: "fr", originalLanguage: "eng",
+			translations: []map[string]any{french}, overviews: []map[string]any{{"language": "eng", "overview": "English overview"}},
+			endpoint:     map[string]any{"language": "fra", "overview": "French overview"},
+			wantLanguage: "fr", wantOverview: "French overview",
+		},
+		{
+			name: "native title still needs French overview", contentType: "movie", language: "fr", originalLanguage: "fra",
+			overviews:    []map[string]any{{"language": "eng", "overview": "English overview"}},
+			endpoint:     map[string]any{"language": "fra", "overview": "French overview"},
+			wantLanguage: "fr", wantOverview: "French overview",
 		},
 		{
 			name: "movie with native title and Portugal overview gets Brazilian overview", contentType: "movie", language: "pt-BR", originalLanguage: "pt",
@@ -1864,8 +1884,10 @@ func TestGetMetadata_UsesTranslationNameNotAlias(t *testing.T) {
 			if err != nil {
 				t.Fatalf("GetMetadata() error = %v", err)
 			}
-			if tt.wantOverview != "" && (result.Overview != tt.wantOverview || result.OverviewLanguage != "") {
-				t.Errorf("overview = %q (%q), want %q in requested language", result.Overview, result.OverviewLanguage, tt.wantOverview)
+			// The SDK flags overviews in a different ISO 639-1 language. Both
+			// Portuguese variants are pt even when one stands in for the other.
+			if tt.wantOverview != "" && (result.Overview != tt.wantOverview || result.OverviewLanguage != tt.wantOverviewLang) {
+				t.Errorf("overview = %q (%q), want %q (%q)", result.Overview, result.OverviewLanguage, tt.wantOverview, tt.wantOverviewLang)
 			}
 			wantTitle := tt.wantTitle
 			if wantTitle == "" {
