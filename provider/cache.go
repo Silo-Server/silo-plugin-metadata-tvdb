@@ -39,6 +39,7 @@ func checkWaitBudget(ctx context.Context, wait time.Duration, errFn func() error
 type cacheEntry[V any] struct {
 	val       V
 	fetchedAt time.Time
+	size      int
 }
 
 type inflightWaiter struct {
@@ -76,6 +77,16 @@ type responseCache[K comparable, V any] struct {
 	gen        uint64
 	entries    map[K]cacheEntry[V]
 	inflight   map[K]*inflightCall[V]
+
+	// Entries have a fixed lifetime from insertion. The oldest is both
+	// the first to expire and the first to evict when the cache fills.
+	order []K
+	// Only the movie cache budgets response bytes and reclaims expired
+	// entries while idle. The other caches expire on access as before.
+	maxBytes int
+	sizeOf   func(V) int
+	bytes    int
+	expiry   *time.Timer
 }
 
 func newResponseCache[K comparable, V any](ttl time.Duration, maxEntries int) *responseCache[K, V] {
@@ -96,11 +107,12 @@ func (c *responseCache[K, V]) getOrFetch(ctx context.Context, key K, fetch func(
 
 	c.mu.Lock()
 	if entry, ok := c.entries[key]; ok {
-		if c.now().Sub(entry.fetchedAt) <= c.ttl {
+		now := c.now()
+		if now.Sub(entry.fetchedAt) < c.ttl {
 			c.mu.Unlock()
 			return entry.val, nil
 		}
-		delete(c.entries, key)
+		c.expireLocked(now)
 	}
 
 	deadline, hasDeadline := ctx.Deadline()
@@ -227,33 +239,53 @@ func (c *responseCache[K, V]) checkWait(key K, call *inflightCall[V], wait time.
 	}, true
 }
 
+// Only a cache miss can start a fetch, and only the current fetch can
+// store its result. Each key therefore appears just once in order.
 func (c *responseCache[K, V]) storeLocked(key K, val V) {
-	now := c.now()
-	if c.maxEntries > 0 && len(c.entries) >= c.maxEntries {
-		if _, exists := c.entries[key]; !exists {
-			for k, e := range c.entries {
-				if now.Sub(e.fetchedAt) > c.ttl {
-					delete(c.entries, k)
-				}
-			}
-			if len(c.entries) >= c.maxEntries {
-				var oldestKey K
-				var oldestTime time.Time
-				first := true
-				for k, e := range c.entries {
-					if first || e.fetchedAt.Before(oldestTime) {
-						oldestKey = k
-						oldestTime = e.fetchedAt
-						first = false
-					}
-				}
-				if !first {
-					delete(c.entries, oldestKey)
-				}
-			}
+	var size int
+	if c.maxBytes > 0 {
+		size = c.sizeOf(val)
+		if size > c.maxBytes {
+			return
 		}
 	}
-	c.entries[key] = cacheEntry[V]{val: val, fetchedAt: now}
+	now := c.now()
+	c.expireLocked(now)
+	for (c.maxEntries > 0 && len(c.entries) >= c.maxEntries) || (c.maxBytes > 0 && c.bytes+size > c.maxBytes) {
+		c.dropOldestLocked()
+	}
+	c.entries[key] = cacheEntry[V]{val: val, fetchedAt: now, size: size}
+	c.order = append(c.order, key)
+	c.bytes += size
+	if c.maxBytes > 0 && c.expiry == nil {
+		c.expiry = time.AfterFunc(c.ttl, c.expire)
+	}
+}
+
+func (c *responseCache[K, V]) dropOldestLocked() {
+	key := c.order[0]
+	c.bytes -= c.entries[key].size
+	delete(c.entries, key)
+	c.order = c.order[1:]
+}
+
+func (c *responseCache[K, V]) expireLocked(now time.Time) {
+	for len(c.order) > 0 && now.Sub(c.entries[c.order[0]].fetchedAt) >= c.ttl {
+		c.dropOldestLocked()
+	}
+}
+
+func (c *responseCache[K, V]) expire() {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	now := c.now()
+	c.expireLocked(now)
+	if len(c.order) == 0 {
+		c.expiry = nil
+		return
+	}
+	// Eviction may have removed the entry that armed the timer.
+	c.expiry.Reset(c.entries[c.order[0]].fetchedAt.Add(c.ttl).Sub(now))
 }
 
 func (c *responseCache[K, V]) len() int {
@@ -267,5 +299,11 @@ func (c *responseCache[K, V]) clear() {
 	c.gen++
 	clear(c.entries)
 	clear(c.inflight)
+	c.order = nil
+	c.bytes = 0
+	// A callback already running will inspect the cleared cache under mu.
+	if c.expiry != nil && c.expiry.Stop() {
+		c.expiry = nil
+	}
 	c.mu.Unlock()
 }

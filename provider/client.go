@@ -44,6 +44,7 @@ const (
 	episodesCacheMaxEntries       = 512
 	seriesExtendedCacheMaxEntries = 512
 	movieExtendedCacheMaxEntries  = 2048
+	movieExtendedCacheMaxBytes    = 32 << 20 // Uncompressed JSON bytes across cached movies.
 	httpMaxIdleConns              = 128
 	httpMaxIdlePerHost            = 64
 )
@@ -80,7 +81,12 @@ type Client struct {
 
 	episodesCache       *responseCache[string, *seriesEpisodes]
 	seriesExtendedCache *responseCache[int, *SeriesExtendedRecord]
-	movieExtendedCache  *responseCache[int, *MovieExtendedRecord]
+	movieExtendedCache  *responseCache[int, *movieResponse]
+}
+
+type movieResponse struct {
+	apiResponse[MovieExtendedRecord]
+	size int
 }
 
 // seriesEpisodes is the assembled (all-pages) result of the bulk episodes
@@ -106,6 +112,9 @@ func NewClient(rateLimit int) *Client {
 	if rateLimit <= 0 {
 		rateLimit = 50
 	}
+	movies := newResponseCache[int, *movieResponse](movieExtendedCacheTTL, movieExtendedCacheMaxEntries)
+	movies.maxBytes = movieExtendedCacheMaxBytes
+	movies.sizeOf = func(resp *movieResponse) int { return resp.size }
 	return &Client{
 		httpClient:              newHTTPClient(),
 		apiKey:                  defaultAPIKey,
@@ -114,7 +123,7 @@ func NewClient(rateLimit int) *Client {
 		proxyBackpressureBudget: defaultProxyBackpressureBudget,
 		episodesCache:           newResponseCache[string, *seriesEpisodes](episodesCacheTTL, episodesCacheMaxEntries),
 		seriesExtendedCache:     newResponseCache[int, *SeriesExtendedRecord](seriesExtendedCacheTTL, seriesExtendedCacheMaxEntries),
-		movieExtendedCache:      newResponseCache[int, *MovieExtendedRecord](movieExtendedCacheTTL, movieExtendedCacheMaxEntries),
+		movieExtendedCache:      movies,
 	}
 }
 
@@ -269,6 +278,12 @@ func (c *Client) getToken() string {
 // doGet executes a GET request against the TVDB API with rate limiting,
 // Bearer token auth, automatic 401 refresh, and JSON decoding into dest.
 func (c *Client) doGet(ctx context.Context, path string, dest any) error {
+	return c.get(ctx, path, func(body io.Reader) error {
+		return json.NewDecoder(io.LimitReader(body, maxResponseBody)).Decode(dest)
+	})
+}
+
+func (c *Client) get(ctx context.Context, path string, decode func(io.Reader) error) error {
 	authRetries := 0
 	var backpressure time.Duration
 
@@ -410,7 +425,7 @@ func (c *Client) doGet(ctx context.Context, path string, dest any) error {
 		}
 
 		// 2xx — decode response.
-		decodeErr := json.NewDecoder(io.LimitReader(resp.Body, maxResponseBody)).Decode(dest)
+		decodeErr := decode(resp.Body)
 		resp.Body.Close()
 		if decodeErr != nil {
 			return fmt.Errorf("tvdb: decode response: %w", decodeErr)
@@ -546,14 +561,35 @@ func (c *Client) GetSeriesExtended(ctx context.Context, id int) (*SeriesExtended
 // GetMovieExtended fetches the extended record for a movie, including
 // translations (needed because movie records don't have an inline overview).
 func (c *Client) GetMovieExtended(ctx context.Context, id int) (*MovieExtendedRecord, error) {
-	return c.movieExtendedCache.getOrFetch(ctx, id, func(fetchCtx context.Context) (*MovieExtendedRecord, error) {
+	if id <= 0 {
+		return nil, fmt.Errorf("tvdb: invalid movie ID %d", id)
+	}
+	resp, err := c.movieExtendedCache.getOrFetch(ctx, id, func(fetchCtx context.Context) (*movieResponse, error) {
 		path := fmt.Sprintf("/movies/%d/extended?meta=translations", id)
-		var resp apiResponse[MovieExtendedRecord]
-		if err := c.doGet(fetchCtx, path, &resp); err != nil {
+		var movie movieResponse
+		err := c.get(fetchCtx, path, func(body io.Reader) error {
+			data, err := io.ReadAll(io.LimitReader(body, maxResponseBody+1))
+			if err != nil {
+				return err
+			}
+			if len(data) > maxResponseBody {
+				return fmt.Errorf("movie response exceeds %d bytes", maxResponseBody)
+			}
+			movie.size = len(data)
+			return json.Unmarshal(data, &movie.apiResponse)
+		})
+		if err != nil {
 			return nil, err
 		}
-		return &resp.Data, nil
+		if movie.Status != "success" || movie.Data.ID != id {
+			return nil, fmt.Errorf("tvdb: invalid response for movie %d", id)
+		}
+		return &movie, nil
 	})
+	if err != nil {
+		return nil, err
+	}
+	return &resp.Data, nil
 }
 
 // GetSeasonExtended fetches the extended record for a season including

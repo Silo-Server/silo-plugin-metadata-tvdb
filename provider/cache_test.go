@@ -4,12 +4,14 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"golang.org/x/time/rate"
@@ -150,6 +152,89 @@ func TestClientCoalescesConcurrentSeriesEpisodesAndCachesMovies(t *testing.T) {
 		t.Fatalf("caches not cleared on base URL change: movie=%d series=%d episodes=%d",
 			client.movieExtendedCache.len(), client.seriesExtendedCache.len(), client.episodesCache.len())
 	}
+}
+
+func TestMovieCacheRetriesInvalidResponses(t *testing.T) {
+	t.Parallel()
+	const valid = `{"status":"success","data":{"id":42,"name":"Recovered"}}`
+	for name, reply := range map[string]string{
+		"empty":     `{}`,
+		"null data": `{"status":"success","data":null}`,
+		"no status": `{"data":{"id":42}}`,
+		"failure":   `{"status":"failure","data":{"id":42}}`,
+		"wrong id":  `{"status":"success","data":{"id":43}}`,
+		"malformed": valid + "!",
+	} {
+		t.Run(name, func(t *testing.T) {
+			client := NewClient(100)
+			transport := &movieTransport{firstReply: reply}
+			client.httpClient.Transport = transport
+			if movie, err := client.GetMovieExtended(t.Context(), 42); err == nil || movie != nil {
+				t.Fatalf("invalid reply yielded movie %+v, error %v", movie, err)
+			}
+			for range 2 {
+				movie, err := client.GetMovieExtended(t.Context(), 42)
+				if err != nil || movie == nil || movie.ID != 42 || movie.Image != "poster.jpg" {
+					t.Fatalf("retry yielded movie %+v, error %v", movie, err)
+				}
+			}
+			if got := transport.gets; got != 2 {
+				t.Fatalf("got %d requests, want one failed request and one cached success", got)
+			}
+		})
+	}
+}
+
+type movieTransport struct {
+	gets       int
+	firstReply string
+}
+
+func (m *movieTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	body := `{"status":"success","data":{"token":"test"}}`
+	if req.Method == http.MethodGet {
+		m.gets++
+		id := strings.TrimSuffix(strings.TrimPrefix(req.URL.Path, "/v4/movies/"), "/extended")
+		body = `{"status":"success","data":{"id":` + id + `,"image":"poster.jpg"}}`
+		if m.gets == 1 && m.firstReply != "" {
+			body = m.firstReply
+		}
+	}
+	return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(body))}, nil
+}
+
+func TestMovieCacheByteLimitAndIdleExpiry(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		client := NewClient(100)
+		transport := new(movieTransport)
+		client.httpClient.Transport = transport
+		cache := client.movieExtendedCache
+		cache.maxBytes = 100 // One response fits, two exceed the limit.
+		get := func(id int) {
+			t.Helper()
+			if movie, err := client.GetMovieExtended(t.Context(), id); err != nil || movie == nil || movie.ID != id {
+				t.Fatalf("movie %d = %+v, error %v", id, movie, err)
+			}
+		}
+		get(1)
+		time.Sleep(time.Minute)
+		get(2)
+		get(2)
+		if cache.len() != 1 || transport.gets != 2 {
+			t.Fatalf("cache has %d entries after %d requests, want only the second movie cached", cache.len(), transport.gets)
+		}
+		// The first entry's expiry must not discard its replacement.
+		time.Sleep(movieExtendedCacheTTL - time.Minute)
+		synctest.Wait()
+		if cache.len() != 1 {
+			t.Fatal("the second movie expired early")
+		}
+		time.Sleep(time.Minute)
+		synctest.Wait()
+		if cache.len() != 0 {
+			t.Fatal("idle movie cache retained an expired record")
+		}
+	})
 }
 
 func TestResponseCacheWaiterCancellation(t *testing.T) {
