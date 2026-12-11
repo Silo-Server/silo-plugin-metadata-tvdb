@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -272,6 +273,8 @@ func (c *Client) getToken() string {
 // Core HTTP
 // ---------------------------------------------------------------------------
 
+var errTVDBNotFound = errors.New("tvdb: HTTP 404")
+
 // doGet executes a GET request against the TVDB API with rate limiting,
 // Bearer token auth, automatic 401 refresh, and JSON decoding into dest.
 func (c *Client) doGet(ctx context.Context, path string, dest any) error {
@@ -414,11 +417,15 @@ func (c *Client) get(ctx context.Context, path string, decode func(io.Reader) er
 		if resp.StatusCode >= 400 {
 			body, _ := io.ReadAll(io.LimitReader(resp.Body, maxResponseBody))
 			resp.Body.Close()
+			statusErr := errTVDBNotFound
+			if resp.StatusCode != http.StatusNotFound {
+				statusErr = fmt.Errorf("tvdb: HTTP %d", resp.StatusCode)
+			}
 			var apiErr apiError
 			if err := json.Unmarshal(body, &apiErr); err == nil && apiErr.Message != "" {
-				return fmt.Errorf("tvdb: HTTP %d: %s", resp.StatusCode, apiErr.Message)
+				return fmt.Errorf("%w: %s", statusErr, apiErr.Message)
 			}
-			return fmt.Errorf("tvdb: HTTP %d", resp.StatusCode)
+			return statusErr
 		}
 
 		// 2xx — decode response.
@@ -627,7 +634,7 @@ func (c *Client) GetSeasonExtended(ctx context.Context, id int) (*SeasonExtended
 }
 
 // GetSeriesTranslation fetches a single-language translation for a series.
-// lang3 must be a 3-letter ISO 639-2 code (e.g. "jpn", "fra").
+// Use TVDB's language code, including regional codes like pt and zhtw.
 func (c *Client) GetSeriesTranslation(ctx context.Context, id int, lang3 string) (*TranslationRecord, error) {
 	path := fmt.Sprintf("/series/%d/translations/%s", id, url.PathEscape(lang3))
 	var resp apiResponse[TranslationRecord]

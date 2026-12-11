@@ -1702,7 +1702,9 @@ func TestGetMetadata_UsesTranslationNameNotAlias(t *testing.T) {
 		originalLanguage string
 		translations     []map[string]any
 		endpoint         map[string]any // the dedicated translation record; nil answers 404
-		wantTitle        string         // default "Friends"
+		endpointCode     string
+		baseEndpoint     map[string]any
+		wantTitle        string // default "Friends"
 		wantLanguage     string
 		wantFallback     bool
 	}{
@@ -1732,8 +1734,36 @@ func TestGetMetadata_UsesTranslationNameNotAlias(t *testing.T) {
 			translations: []map[string]any{english}, endpoint: english, wantLanguage: "es", wantFallback: true,
 		},
 		{
+			name: "Brazilian endpoint beats embedded Portugal title", contentType: "movie", language: "pt-BR", originalLanguage: "eng",
+			translations: []map[string]any{portugal}, endpointCode: "pt", endpoint: brazil,
+			wantTitle: "Uma Família da Pesada", wantLanguage: "pt",
+		},
+		{
+			name: "missing Brazilian endpoint keeps Portugal endpoint fallback", contentType: "movie", language: "pt-BR", originalLanguage: "eng",
+			endpointCode: "pt", baseEndpoint: map[string]any{"language": "por", "name": "Amigos"},
+			wantTitle: "Amigos", wantLanguage: "pt", wantFallback: true,
+		},
+		{
+			name: "Brazilian endpoint title is a fallback in Portugal", contentType: "movie", language: "pt-PT", originalLanguage: "eng",
+			endpointCode: "por", endpoint: brazil, wantTitle: "Uma Família da Pesada", wantLanguage: "pt", wantFallback: true,
+		},
+		{
+			name: "embedded Portugal title survives absent Brazilian translation", contentType: "series", language: "pt-BR", originalLanguage: "eng",
+			translations: []map[string]any{{"language": "por", "name": "Amigos"}}, endpointCode: "pt",
+			wantTitle: "Amigos", wantLanguage: "pt", wantFallback: true,
+		},
+		{
+			name: "Traditional Chinese endpoint beats Simplified original", contentType: "movie", language: "zh-Hant-CN", originalLanguage: "zho",
+			endpointCode: "zhtw", endpoint: map[string]any{"language": "zhtw", "name": "六人行"}, wantTitle: "六人行", wantLanguage: "zh",
+		},
+		{
+			name: "Traditional Chinese embedded title is a Simplified fallback", contentType: "movie", language: "zh-Hans", originalLanguage: "eng",
+			translations: []map[string]any{{"language": "zhtw", "name": "六人行"}}, endpointCode: "zho",
+			wantTitle: "六人行", wantLanguage: "zh", wantFallback: true,
+		},
+		{
 			// TVDB's "por" is Portuguese as used in Portugal and "pt" is Brazilian.
-			name: "Brazilian Portuguese", contentType: "series", language: "pt-BR", originalLanguage: "eng",
+			name: "Brazilian Portuguese", endpointCode: "pt", contentType: "series", language: "pt-BR", originalLanguage: "eng",
 			translations: []map[string]any{english, portugal, brazil}, wantTitle: "Uma Família da Pesada", wantLanguage: "pt",
 		},
 		{
@@ -1742,7 +1772,7 @@ func TestGetMetadata_UsesTranslationNameNotAlias(t *testing.T) {
 		},
 		{
 			// The script subtag picks TVDB's Traditional Chinese ("zhtw") over Simplified ("zho").
-			name: "Traditional Chinese with a region", contentType: "series", language: "zh-Hant-TW", originalLanguage: "eng",
+			name: "Traditional Chinese with a region", endpointCode: "zhtw", contentType: "series", language: "zh-Hant-TW", originalLanguage: "eng",
 			translations: []map[string]any{english, {"language": "zho", "name": "老友记"}, {"language": "zhtw", "name": "六人行"}},
 			wantTitle:    "六人行", wantLanguage: "zh",
 		},
@@ -1754,6 +1784,10 @@ func TestGetMetadata_UsesTranslationNameNotAlias(t *testing.T) {
 			base := "/series/100"
 			if tt.contentType == "movie" {
 				base = "/movies/100"
+			}
+			endpointCode := tt.endpointCode
+			if endpointCode == "" {
+				endpointCode = toLang3(tt.language)
 			}
 			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				w.Header().Set("Content-Type", "application/json")
@@ -1769,12 +1803,14 @@ func TestGetMetadata_UsesTranslationNameNotAlias(t *testing.T) {
 							"translations": map[string]any{"nameTranslations": tt.translations},
 						},
 					})
-				case r.Method == http.MethodGet && r.URL.Path == base+"/translations/"+toLang3(tt.language):
+				case r.Method == http.MethodGet && r.URL.Path == base+"/translations/"+endpointCode:
 					if tt.endpoint == nil {
 						http.NotFound(w, r)
 						return
 					}
 					_ = json.NewEncoder(w).Encode(map[string]any{"status": "success", "data": tt.endpoint})
+				case tt.baseEndpoint != nil && r.Method == http.MethodGet && r.URL.Path == base+"/translations/"+toLang3(tt.language):
+					_ = json.NewEncoder(w).Encode(map[string]any{"status": "success", "data": tt.baseEndpoint})
 				default:
 					t.Errorf("unexpected request: %s %s", r.Method, r.URL.String())
 					http.NotFound(w, r)
