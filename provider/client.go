@@ -75,6 +75,7 @@ type Client struct {
 	tokenMu     sync.RWMutex // protects token read/write
 	refreshMu   sync.Mutex   // serialises re-auth attempts
 	limiter     *rate.Limiter
+	rateGate    chan struct{} // serializes provisional reservations, never the wait
 	// proxyBackpressureBudget is the most one request waits on proxy
 	// Retry-After responses in total.
 	proxyBackpressureBudget time.Duration
@@ -115,6 +116,7 @@ func NewClient(rateLimit int) *Client {
 		apiKey:                  defaultAPIKey,
 		baseURL:                 defaultBaseURL,
 		limiter:                 rate.NewLimiter(rate.Limit(rateLimit), rateLimit),
+		rateGate:                make(chan struct{}, 1),
 		proxyBackpressureBudget: defaultProxyBackpressureBudget,
 		episodesCache:           newResponseCache[string, *seriesEpisodes](episodesCacheTTL, episodesCacheMaxEntries),
 		seriesExtendedCache:     newResponseCache[int, *SeriesExtendedRecord](seriesExtendedCacheTTL, seriesExtendedCacheMaxEntries),
@@ -433,45 +435,54 @@ func (c *Client) get(ctx context.Context, path string, decode func(io.Reader) er
 // waitRateLimit waits for a rate-limiter token while preserving per-waiter
 // deadline checks on coalesced cache fetches.
 func (c *Client) waitRateLimit(ctx context.Context) error {
-	budget := waitBudgetFromContext(ctx)
-	if budget == nil {
-		return c.limiter.Wait(ctx)
+	r, clearWait, err := c.reserveRateSlot(ctx)
+	if err != nil || r == nil {
+		return err
+	}
+	defer clearWait()
+	timer := time.NewTimer(r.Delay())
+	defer timer.Stop()
+	select {
+	case <-timer.C:
+		return nil
+	case <-ctx.Done():
+		r.Cancel()
+		return ctx.Err()
+	}
+}
+
+// CancelAt cannot fully restore a rejected reservation if a later one
+// already exists. Both ordinary and coalesced requests must finish checking
+// their deadlines before the next request can reserve a slot.
+func (c *Client) reserveRateSlot(ctx context.Context) (*rate.Reservation, func(), error) {
+	select {
+	case c.rateGate <- struct{}{}:
+		defer func() { <-c.rateGate }()
+	case <-ctx.Done():
+		return nil, nil, ctx.Err()
 	}
 	if err := ctx.Err(); err != nil {
-		return err
+		return nil, nil, err
 	}
 	now := time.Now()
 	r := c.limiter.ReserveN(now, 1)
 	if !r.OK() {
-		return fmt.Errorf("tvdb: rate limiter burst %d cannot serve request", c.limiter.Burst())
+		return nil, nil, fmt.Errorf("tvdb: rate limiter burst %d cannot serve request", c.limiter.Burst())
 	}
 	delay := r.DelayFrom(now)
 	if delay == 0 {
-		return nil
+		return nil, nil, nil
 	}
 	deadlineErr := func() error {
 		return fmt.Errorf("rate: Wait(n=1) would exceed context deadline")
 	}
-	if delay == rate.InfDuration {
-		r.CancelAt(now)
-		return deadlineErr()
+	if delay != rate.InfDuration {
+		if clearWait, ok := checkWaitBudget(ctx, delay, deadlineErr); ok {
+			return r, clearWait, nil
+		}
 	}
-	clearWait, ok := budget.check(delay, deadlineErr)
-	if !ok {
-		r.CancelAt(now)
-		return deadlineErr()
-	}
-	timer := time.NewTimer(delay)
-	select {
-	case <-timer.C:
-		clearWait()
-		return nil
-	case <-ctx.Done():
-		timer.Stop()
-		clearWait()
-		r.Cancel()
-		return ctx.Err()
-	}
+	r.CancelAt(now)
+	return nil, nil, deadlineErr()
 }
 
 // retryAfterOrDefault parses the Retry-After header (seconds) or falls back
@@ -582,9 +593,9 @@ func (c *Client) GetMovieExtended(ctx context.Context, id int) (*MovieExtendedRe
 		if movie.Status != "success" || movie.Data.ID != id {
 			return nil, false, fmt.Errorf("tvdb: invalid response for movie %d", id)
 		}
-		// A valid ID can still yield a title from the separate translation
-		// endpoint. Let this lookup try it and refetch sparse data next time.
-		if strings.TrimSpace(movie.Data.Name) == "" && strings.TrimSpace(movie.Data.Image) == "" && len(movie.Data.Artworks) == 0 {
+		// A titleless response may still provide artwork or an ID for a
+		// translation lookup. Let this request use it, then fetch afresh.
+		if strings.TrimSpace(movie.Data.Name) == "" {
 			if name, _ := defaultMovieTitle(movie.Data.Translations); name == "" {
 				return data, false, nil
 			}

@@ -328,7 +328,7 @@ func (p *Provider) getMovieMetadata(ctx context.Context, id int, lang string) (*
 				}
 				// toLang3 asks for English when it has no code for lang, so
 				// check the record is in the requested language.
-				if tr.Name != "" && !titleTranslated && languageMatches(lang, tr.Language) {
+				if strings.TrimSpace(tr.Name) != "" && !titleTranslated && languageMatches(lang, tr.Language) {
 					title, titleTranslated = tr.Name, true
 				}
 			}
@@ -845,13 +845,13 @@ func findTranslationName(td *TranslationData, lang string) string {
 	}
 	if regional := tvdbRegionalLanguage(lang); regional != "" {
 		for _, t := range td.NameTranslations {
-			if t.Name != "" && !t.IsAlias && t.Language == regional {
+			if strings.TrimSpace(t.Name) != "" && !t.IsAlias && t.Language == regional {
 				return t.Name
 			}
 		}
 	}
 	for _, t := range td.NameTranslations {
-		if t.Name != "" && !t.IsAlias && languageMatches(lang, t.Language) {
+		if strings.TrimSpace(t.Name) != "" && !t.IsAlias && languageMatches(lang, t.Language) {
 			return t.Name
 		}
 	}

@@ -263,18 +263,13 @@ func TestGetImagesReturnsArtworkImageURLs(t *testing.T) {
 
 func TestMovieMetadataRequiresTitleAfterTranslation(t *testing.T) {
 	client := NewClient(100)
-	client.httpClient.Transport = new(movieTransport) // Only a poster.
+	client.httpClient.Transport = &movieTransport{firstReply: `{"status":"success","data":{"id":42,"image":"poster.jpg"}}`}
 	p := NewProviderWithClient(client)
 	ids := map[string]string{"tvdb": "42"}
 	req := metadata.MetadataRequest{ContentType: "movie", ProviderIDs: ids}
 	if got, err := p.GetMetadata(t.Context(), req); err == nil || got != nil {
 		t.Fatalf("poster alone yielded metadata %+v, error %v", got, err)
 	}
-	images, err := p.GetImages(t.Context(), metadata.ImageRequest{ContentType: "movie", ProviderIDs: ids})
-	if err != nil || len(images) != 1 || images[0].URL != "poster.jpg" {
-		t.Fatalf("missing movie artwork: %+v, %v", images, err)
-	}
-
 	client = NewClient(100)
 	client.httpClient.Transport = &movieTransport{firstReply: `{"status":"success","data":{"id":42,"originalLanguage":"eng",
 		"translations":{"nameTranslations":[{"language":"eng","name":"Translated"}],"overviewTranslations":[{"language":"eng","overview":"Plot"}]}}}`}
@@ -285,6 +280,21 @@ func TestMovieMetadataRequiresTitleAfterTranslation(t *testing.T) {
 	}
 }
 
+func TestMovieArtworkDoesNotHideRecoveredTitle(t *testing.T) {
+	client := NewClient(100)
+	client.httpClient.Transport = &movieTransport{firstReply: `{"status":"success","data":{"id":42,"image":"poster.jpg"}}`}
+	p := NewProviderWithClient(client)
+	ids := map[string]string{"tvdb": "42"}
+	images, err := p.GetImages(t.Context(), metadata.ImageRequest{ContentType: "movie", ProviderIDs: ids})
+	if err != nil || len(images) != 1 || images[0].URL != "poster.jpg" {
+		t.Fatalf("missing movie artwork: %+v, %v", images, err)
+	}
+	got, err := p.GetMetadata(t.Context(), metadata.MetadataRequest{ContentType: "movie", ProviderIDs: ids})
+	if err != nil || got == nil || got.Title != "Recovered" {
+		t.Fatalf("movie after poster lookup: %+v, %v", got, err)
+	}
+}
+
 func TestMovieMetadataRecoversTitleFromEndpoint(t *testing.T) {
 	var calls atomic.Int32
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -292,11 +302,15 @@ func TestMovieMetadataRecoversTitleFromEndpoint(t *testing.T) {
 		case "/login":
 			_, _ = w.Write([]byte(`{"status":"success","data":{"token":"test"}}`))
 		case "/movies/42/extended":
-			if calls.Add(1) == 1 {
+			switch calls.Add(1) {
+			case 1:
 				_, _ = w.Write([]byte(`{"status":"success","data":{"id":42}}`))
-				return
+			case 2:
+				_, _ = w.Write([]byte(`{"status":"success","data":{"id":42,"originalLanguage":"fra",
+					"translations":{"nameTranslations":[{"language":"fra","name":"  "}],"overviewTranslations":[{"language":"fra","overview":"Résumé"}]}}}`))
+			default:
+				_, _ = w.Write([]byte(`{"status":"success","data":{"id":42,"name":"Recovered"}}`))
 			}
-			_, _ = w.Write([]byte(`{"status":"success","data":{"id":42,"name":"Recovered"}}`))
 		case "/movies/42/translations/fra":
 			_, _ = w.Write([]byte(`{"status":"success","data":{"language":"fra","name":"Traduction"}}`))
 		default:
@@ -308,14 +322,16 @@ func TestMovieMetadataRecoversTitleFromEndpoint(t *testing.T) {
 	client.SetBaseURL(server.URL)
 	p := NewProviderWithClient(client)
 	req := metadata.MetadataRequest{ContentType: "movie", ProviderIDs: map[string]string{"tvdb": "42"}, Language: "fr"}
-	got, err := p.GetMetadata(t.Context(), req)
-	if err != nil || got == nil || got.Title != "Traduction" || got.TitleLanguage != "fr" {
-		t.Fatalf("movie from translation endpoint = %+v, %v", got, err)
+	for _, why := range []string{"missing title", "whitespace title with overview"} {
+		got, err := p.GetMetadata(t.Context(), req)
+		if err != nil || got == nil || got.Title != "Traduction" || got.TitleLanguage != "fr" {
+			t.Fatalf("movie from translation endpoint (%s) = %+v, %v", why, got, err)
+		}
 	}
 	req.Language = ""
-	got, err = p.GetMetadata(t.Context(), req)
-	if err != nil || got == nil || got.Title != "Recovered" || calls.Load() != 2 {
-		t.Fatalf("second lookup reused an incomplete movie: %+v, %v", got, err)
+	got, err := p.GetMetadata(t.Context(), req)
+	if err != nil || got == nil || got.Title != "Recovered" || calls.Load() != 3 {
+		t.Fatalf("lookup reused an incomplete movie: %+v, %v", got, err)
 	}
 }
 
