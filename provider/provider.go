@@ -335,6 +335,10 @@ func (p *Provider) getMovieMetadata(ctx context.Context, id int, lang string) (*
 		}
 	}
 
+	titleLanguage := resolvedTitleLanguage(lang, movie.OriginalLanguage, titleTranslated)
+	if lang == "" && strings.TrimSpace(title) == "" {
+		title, titleLanguage = defaultMovieTitle(movie.Translations)
+	}
 	if strings.TrimSpace(title) == "" {
 		return nil, fmt.Errorf("tvdb: missing title for movie %d", id)
 	}
@@ -346,7 +350,7 @@ func (p *Provider) getMovieMetadata(ctx context.Context, id int, lang string) (*
 		OriginalLanguage:     toLang1(movie.OriginalLanguage),
 		TitleAliases:         extendedAliases(title, movie.Name, movie.OriginalLanguage, movie.Aliases, movie.Translations),
 		TitleAliasesComplete: true,
-		TitleLanguage:        resolvedTitleLanguage(lang, movie.OriginalLanguage, titleTranslated),
+		TitleLanguage:        titleLanguage,
 		TitleIsFallback:      titleIsFallback(lang, movie.OriginalLanguage, titleTranslated),
 		Overview:             overview,
 		OverviewLanguage:     textLanguage(lang, overviewLanguage, overview),
@@ -809,6 +813,26 @@ func extractYear(yearStr string) int {
 		return 0
 	}
 	return y
+}
+
+// Without a language preference, use the primary translated name or the
+// first nonempty name. An alias cannot supply a movie's title.
+func defaultMovieTitle(td *TranslationData) (name, language string) {
+	if td == nil {
+		return "", ""
+	}
+	for _, tr := range td.NameTranslations {
+		if tr.IsAlias || strings.TrimSpace(tr.Name) == "" {
+			continue
+		}
+		if tr.IsPrimary {
+			return tr.Name, toLang1(tr.Language)
+		}
+		if name == "" {
+			name, language = tr.Name, toLang1(tr.Language)
+		}
+	}
+	return name, language
 }
 
 // findTranslationName selects a name translation matching the requested

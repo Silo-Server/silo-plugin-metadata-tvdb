@@ -285,6 +285,53 @@ func TestMovieMetadataRequiresTitleAfterTranslation(t *testing.T) {
 	}
 }
 
+func TestMovieMetadataRecoversTitleFromEndpoint(t *testing.T) {
+	var calls atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/login":
+			_, _ = w.Write([]byte(`{"status":"success","data":{"token":"test"}}`))
+		case "/movies/42/extended":
+			if calls.Add(1) == 1 {
+				_, _ = w.Write([]byte(`{"status":"success","data":{"id":42}}`))
+				return
+			}
+			_, _ = w.Write([]byte(`{"status":"success","data":{"id":42,"name":"Recovered"}}`))
+		case "/movies/42/translations/fra":
+			_, _ = w.Write([]byte(`{"status":"success","data":{"language":"fra","name":"Traduction"}}`))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer server.Close()
+	client := NewClient(100)
+	client.SetBaseURL(server.URL)
+	p := NewProviderWithClient(client)
+	req := metadata.MetadataRequest{ContentType: "movie", ProviderIDs: map[string]string{"tvdb": "42"}, Language: "fr"}
+	got, err := p.GetMetadata(t.Context(), req)
+	if err != nil || got == nil || got.Title != "Traduction" || got.TitleLanguage != "fr" {
+		t.Fatalf("movie from translation endpoint = %+v, %v", got, err)
+	}
+	req.Language = ""
+	got, err = p.GetMetadata(t.Context(), req)
+	if err != nil || got == nil || got.Title != "Recovered" || calls.Load() != 2 {
+		t.Fatalf("second lookup reused an incomplete movie: %+v, %v", got, err)
+	}
+}
+
+func TestMovieMetadataUsesEmbeddedTitleWithoutLanguage(t *testing.T) {
+	client := NewClient(100)
+	client.httpClient.Transport = &movieTransport{firstReply: `{"status":"success","data":{"id":42,"originalLanguage":"jpn",
+		"translations":{"nameTranslations":[{"language":"jpn","name":"Alias","isAlias":true},
+			{"language":"eng","name":"Alternate"},{"language":"fra","name":"Titre","isPrimary":true}]}}}`}
+	p := NewProviderWithClient(client)
+	req := metadata.MetadataRequest{ContentType: "movie", ProviderIDs: map[string]string{"tvdb": "42"}}
+	got, err := p.GetMetadata(t.Context(), req)
+	if err != nil || got == nil || got.Title != "Titre" || got.TitleLanguage != "fr" {
+		t.Fatalf("movie without a preferred language = %+v, %v", got, err)
+	}
+}
+
 func TestGetImagesUsesMovieClearLogoNotClearArt(t *testing.T) {
 	t.Parallel()
 

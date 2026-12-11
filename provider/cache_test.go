@@ -163,7 +163,6 @@ func TestMovieCacheRetriesInvalidResponses(t *testing.T) {
 		"no status": `{"data":{"id":42}}`,
 		"failure":   `{"status":"failure","data":{"id":42}}`,
 		"wrong id":  `{"status":"success","data":{"id":43,"name":"Not it"}}`,
-		"id only":   `{"status":"success","data":{"id":42}}`,
 		"malformed": valid + "!",
 	} {
 		t.Run(name, func(t *testing.T) {

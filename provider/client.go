@@ -562,7 +562,7 @@ func (c *Client) GetMovieExtended(ctx context.Context, id int) (*MovieExtendedRe
 	// Decoded cast and artwork arrays can be much larger than the JSON.
 	// Retain only the validated bytes. Each caller owns its decoded record.
 	var movie apiResponse[MovieExtendedRecord]
-	raw, err := c.movieExtendedCache.getOrFetch(ctx, id, func(fetchCtx context.Context) ([]byte, error) {
+	raw, err := c.movieExtendedCache.getOrFetchConditional(ctx, id, func(fetchCtx context.Context) ([]byte, bool, error) {
 		path := fmt.Sprintf("/movies/%d/extended?meta=translations", id)
 		var data []byte
 		err := c.get(fetchCtx, path, func(body io.Reader) error {
@@ -577,16 +577,19 @@ func (c *Client) GetMovieExtended(ctx context.Context, id int) (*MovieExtendedRe
 			return json.Unmarshal(data, &movie)
 		})
 		if err != nil {
-			return nil, err
+			return nil, false, err
 		}
 		if movie.Status != "success" || movie.Data.ID != id {
-			return nil, fmt.Errorf("tvdb: invalid response for movie %d", id)
+			return nil, false, fmt.Errorf("tvdb: invalid response for movie %d", id)
 		}
-		if strings.TrimSpace(movie.Data.Name) == "" && strings.TrimSpace(movie.Data.Image) == "" &&
-			len(movie.Data.Artworks) == 0 && (movie.Data.Translations == nil || len(movie.Data.Translations.NameTranslations) == 0) {
-			return nil, fmt.Errorf("tvdb: missing title and artwork for movie %d", id)
+		// A valid ID can still yield a title from the separate translation
+		// endpoint. Let this lookup try it and refetch sparse data next time.
+		if strings.TrimSpace(movie.Data.Name) == "" && strings.TrimSpace(movie.Data.Image) == "" && len(movie.Data.Artworks) == 0 {
+			if name, _ := defaultMovieTitle(movie.Data.Translations); name == "" {
+				return data, false, nil
+			}
 		}
-		return bytes.Clone(bytes.TrimSpace(data)), nil
+		return bytes.Clone(bytes.TrimSpace(data)), true, nil
 	})
 	if err != nil {
 		return nil, err

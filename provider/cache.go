@@ -100,6 +100,15 @@ func newResponseCache[K comparable, V any](ttl time.Duration, maxEntries int) *r
 }
 
 func (c *responseCache[K, V]) getOrFetch(ctx context.Context, key K, fetch func(context.Context) (V, error)) (V, error) {
+	return c.getOrFetchConditional(ctx, key, func(ctx context.Context) (V, bool, error) {
+		val, err := fetch(ctx)
+		return val, true, err
+	})
+}
+
+// getOrFetchConditional shares the result with all current waiters, but
+// keeps it for later requests only when fetch returns true and no error.
+func (c *responseCache[K, V]) getOrFetchConditional(ctx context.Context, key K, fetch func(context.Context) (V, bool, error)) (V, error) {
 	if err := ctx.Err(); err != nil {
 		var zero V
 		return zero, err
@@ -151,13 +160,13 @@ func (c *responseCache[K, V]) getOrFetch(ctx context.Context, key K, fetch func(
 
 		go func() {
 			defer fetchCancel()
-			val, err := fetch(fetchCtx)
+			val, keep, err := fetch(fetchCtx)
 			c.mu.Lock()
 			call.val = val
 			call.err = err
 			if cur, exists := c.inflight[key]; exists && cur == call {
 				delete(c.inflight, key)
-				if err == nil && c.gen == call.gen {
+				if err == nil && keep && c.gen == call.gen {
 					c.storeLocked(key, val)
 				}
 			}
