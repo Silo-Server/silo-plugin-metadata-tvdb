@@ -119,9 +119,9 @@ func TestProxyModeCanBeDisabledAgain(t *testing.T) {
 	if _, err := c.getAllSeriesEpisodes(ctx, 81189, officialSeasonType, ""); err != nil {
 		t.Fatalf("getAllSeriesEpisodes: %v", err)
 	}
-	if c.getToken() == "" || len(c.seriesExtendedCache) == 0 || len(c.episodesCache) == 0 {
+	if c.getToken() == "" || c.seriesExtendedCache.len() == 0 || c.episodesCache.len() == 0 {
 		t.Fatalf("setup did not populate the session: token=%q series=%d episodes=%d",
-			c.getToken(), len(c.seriesExtendedCache), len(c.episodesCache))
+			c.getToken(), c.seriesExtendedCache.len(), c.episodesCache.len())
 	}
 
 	if err := c.SetProxyURL(""); err != nil {
@@ -133,8 +133,8 @@ func TestProxyModeCanBeDisabledAgain(t *testing.T) {
 	if c.getToken() != "" {
 		t.Fatalf("token = %q, want it cleared when leaving proxy mode", c.getToken())
 	}
-	if len(c.seriesExtendedCache) != 0 || len(c.episodesCache) != 0 {
-		t.Fatalf("caches not cleared: series=%d episodes=%d", len(c.seriesExtendedCache), len(c.episodesCache))
+	if c.seriesExtendedCache.len() != 0 || c.episodesCache.len() != 0 {
+		t.Fatalf("caches not cleared: series=%d episodes=%d", c.seriesExtendedCache.len(), c.episodesCache.len())
 	}
 }
 
@@ -153,7 +153,7 @@ func TestSetProxyURLKeepsSessionWhenUnchanged(t *testing.T) {
 	if err := c.SetProxyURL(server.URL + "/"); err != nil {
 		t.Fatal(err)
 	}
-	if c.getToken() == "" || len(c.seriesExtendedCache) == 0 {
+	if c.getToken() == "" || c.seriesExtendedCache.len() == 0 {
 		t.Fatal("re-applying the same proxy URL dropped the session")
 	}
 	if _, err := c.GetSeriesExtended(ctx, 81189); err != nil {
