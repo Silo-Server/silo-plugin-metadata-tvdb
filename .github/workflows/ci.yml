@@ -12,5 +12,3 @@ permissions:
 jobs:
   ci:
     uses: Silo-Server/silo-plugin-metadata-tvdb/.github/workflows/trusted-linux-ci.yml@main
-    with:
-      self_hosted: false
