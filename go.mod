@@ -1,6 +1,8 @@
 module github.com/Silo-Server/silo-plugin-tvdb
 
-go 1.26.12
+go 1.26.3
+
+toolchain go1.26.12
 
 require (
 	github.com/Silo-Server/silo-plugin-sdk v0.40.0
