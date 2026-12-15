@@ -1,21 +1,14 @@
 name: Trusted Linux CI
 
-# Runner-group policy allows this file only at refs/heads/main.
-# The host controller checks live membership and creates a runner for this run.
 on:
   workflow_call:
-    inputs:
-      self_hosted:
-        type: boolean
-        required: false
-        default: false
 
 permissions:
   contents: read
 
 jobs:
   test:
-    runs-on: ${{ inputs.self_hosted && (github.repository == 'Silo-Server/silo-plugin-metadata-tvdb' && ((github.event_name == 'pull_request' && contains(fromJSON(vars.SILO_CI_MEMBERS || '[]'), github.event.pull_request.user.login)) || (github.event_name != 'pull_request' && github.ref == 'refs/heads/main'))) && fromJSON(format('["self-hosted","linux","x64","silo-linux","silo-run-{0}-{1}","silo-job-test"]', github.run_id, github.run_attempt)) || 'ubuntu-latest' }}
+    runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
