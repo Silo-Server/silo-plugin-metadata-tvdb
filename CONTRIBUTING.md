@@ -7,10 +7,18 @@ plugin-specific workflow.
 
 ## Before you start
 
-Open an [issue](https://github.com/Silo-Server/silo-plugin-metadata-tvdb/issues)
-before changing matching, metadata mapping, image resolution, configuration, or
-the advertised capabilities. This repository owns TVDB provider behavior;
-plugin contracts belong in
+We accept pull requests from maintainers and eligible contributors. Contributors
+need a previous pull request merged in a Silo repository or a maintainer’s
+invitation.
+
+Bug fixes do not require a new issue. Describe the problem and how you verified
+the fix in the pull request. Link an existing issue if one covers the bug.
+
+For work beyond a bug fix, coordinate with maintainers before changing
+matching, metadata mapping, image resolution, configuration, or the advertised
+capabilities.
+
+This repository owns TVDB provider behavior; plugin contracts belong in
 [`silo-plugin-sdk`](https://github.com/Silo-Server/silo-plugin-sdk), while host
 metadata orchestration belongs in
 [`silo-server`](https://github.com/Silo-Server/silo-server).
