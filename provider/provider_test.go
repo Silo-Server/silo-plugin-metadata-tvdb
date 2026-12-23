@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -1012,6 +1013,10 @@ func newTranslationTestServer(t *testing.T, translationCalls *atomic.Int32) *htt
 						"nameTranslations": []map[string]any{
 							{"language": "jpn", "name": "Original Japanese Title"},
 							{"language": "eng", "name": "English Series Title"},
+							{"language": "eng", "name": "An Alias", "isAlias": true},
+							{"language": "por", "name": "Título"},
+							{"language": "pt", "name": "Título"},
+							{"language": "zhtw", "name": "標題"},
 						},
 						"overviewTranslations": []map[string]any{
 							{"language": "jpn", "overview": "Original Japanese overview"},
@@ -1164,6 +1169,14 @@ func TestGetSeriesMetadata_TranslatesNonNativeLanguage(t *testing.T) {
 	}
 	if !foundOriginal || !foundEnglish {
 		t.Fatalf("title aliases = %#v, want Japanese original and English localized aliases", result.TitleAliases)
+	}
+	// Portugal's and Brazil's titles stay apart even when they match.
+	want := []metadata.LocalizedTitle{
+		{Title: "Original Japanese Title", Language: "ja"}, {Title: "English Series Title", Language: "en"},
+		{Title: "Título", Language: "pt-PT"}, {Title: "Título", Language: "pt-BR"}, {Title: "標題", Language: "zh-Hant"},
+	}
+	if !slices.Equal(result.LocalizedTitles, want) {
+		t.Fatalf("localized titles = %#v, want %#v", result.LocalizedTitles, want)
 	}
 }
 

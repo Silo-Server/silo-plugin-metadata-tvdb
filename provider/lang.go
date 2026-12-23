@@ -103,3 +103,19 @@ func toLang1(lang string) string {
 	}
 	return norm
 }
+
+// titleLanguageTag is toLang1 for a title the host may show, keeping apart the
+// variants TVDB keeps apart: see tvdbRegionalLanguage.
+func titleLanguageTag(code string) string {
+	switch normalizeLanguageTag(code) {
+	case "pt":
+		return "pt-BR"
+	case "por":
+		return "pt-PT"
+	case "zho":
+		return "zh-Hans"
+	case "zhtw":
+		return "zh-Hant"
+	}
+	return toLang1(code)
+}

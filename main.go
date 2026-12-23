@@ -375,6 +375,7 @@ func metadataItemFromResult(result *metadata.MetadataResult, itemType string) (*
 		People:               peopleToRecords(result.People),
 		TitleAliases:         aliasesToProto(result.TitleAliases),
 		TitleAliasesComplete: result.TitleAliasesComplete,
+		LocalizedTitles:      localizedTitlesToProto(result.LocalizedTitles),
 		TitleLanguage:        result.TitleLanguage,
 		TitleIsFallback:      result.TitleIsFallback,
 	}, nil
@@ -387,6 +388,14 @@ func aliasesToProto(aliases []metadata.TitleAlias) []*pluginv1.TitleAlias {
 			continue
 		}
 		out = append(out, &pluginv1.TitleAlias{Title: alias.Title, Language: alias.Language, Kind: alias.Kind})
+	}
+	return out
+}
+
+func localizedTitlesToProto(titles []metadata.LocalizedTitle) []*pluginv1.LocalizedTitle {
+	out := make([]*pluginv1.LocalizedTitle, 0, len(titles))
+	for _, title := range titles {
+		out = append(out, &pluginv1.LocalizedTitle{Title: title.Title, Language: title.Language})
 	}
 	return out
 }
