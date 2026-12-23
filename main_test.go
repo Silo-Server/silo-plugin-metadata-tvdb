@@ -82,6 +82,19 @@ func TestImageRecordMetadataIncludesArtworkTextSignal(t *testing.T) {
 	}
 }
 
+func TestMetadataItemFromResult_SendsLocalizedTitles(t *testing.T) {
+	item, err := metadataItemFromResult(&metadata.MetadataResult{
+		HasMetadata: true, Title: "Example", LocalizedTitles: []metadata.LocalizedTitle{{Title: "Exemple", Language: "fr"}},
+	}, "movie")
+	if err != nil {
+		t.Fatal(err)
+	}
+	titles := item.GetLocalizedTitles()
+	if len(titles) != 1 || titles[0].GetTitle() != "Exemple" || titles[0].GetLanguage() != "fr" {
+		t.Fatalf("localized titles = %v, want the French title", titles)
+	}
+}
+
 func TestPersonDetailRecordFromResult_CanonicalizesPhotoPath(t *testing.T) {
 	record, err := personDetailRecordFromResult(&metadata.PersonDetailResult{
 		Name:           "Sigourney Weaver",
