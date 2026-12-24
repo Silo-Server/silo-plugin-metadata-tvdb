@@ -178,6 +178,20 @@ func extendedAliases(localized, original, originalLanguage string, values []Alia
 	return aliases
 }
 
+// localizedTitles lists TVDB's title in each language it has one for.
+func localizedTitles(translations *TranslationData) []metadata.LocalizedTitle {
+	if translations == nil {
+		return nil
+	}
+	var titles []metadata.LocalizedTitle
+	for _, translation := range translations.NameTranslations {
+		if name := strings.TrimSpace(translation.Name); name != "" && !translation.IsAlias {
+			titles = append(titles, metadata.LocalizedTitle{Title: name, Language: titleLanguageTag(translation.Language)})
+		}
+	}
+	return titles
+}
+
 func appendTitleAlias(aliases []metadata.TitleAlias, title, language, kind string) []metadata.TitleAlias {
 	title = strings.TrimSpace(title)
 	if title == "" {
@@ -316,6 +330,7 @@ func (p *Provider) getMovieMetadata(ctx context.Context, id int, lang string) (*
 		OriginalLanguage:     toLang1(movie.OriginalLanguage),
 		TitleAliases:         extendedAliases(title.value, movie.Name, movie.OriginalLanguage, movie.Aliases, movie.Translations),
 		TitleAliasesComplete: true,
+		LocalizedTitles:      localizedTitles(movie.Translations),
 		TitleLanguage:        title.baseLanguage(),
 		TitleIsFallback:      lang != "" && !title.matches(lang),
 		Overview:             overview.value,
@@ -390,6 +405,7 @@ func (p *Provider) getSeriesMetadata(ctx context.Context, id int, lang string) (
 		OriginalLanguage:     toLang1(series.OriginalLanguage),
 		TitleAliases:         extendedAliases(title.value, series.Name, series.OriginalLanguage, series.Aliases, series.Translations),
 		TitleAliasesComplete: true,
+		LocalizedTitles:      localizedTitles(series.Translations),
 		TitleLanguage:        title.baseLanguage(),
 		TitleIsFallback:      lang != "" && !title.matches(lang),
 		Overview:             overview.value,

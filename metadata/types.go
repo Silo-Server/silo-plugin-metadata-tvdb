@@ -37,6 +37,12 @@ type TitleAlias struct {
 	Kind     string
 }
 
+// LocalizedTitle is the work's title in one language, a BCP 47 tag.
+type LocalizedTitle struct {
+	Title    string
+	Language string
+}
+
 // MetadataRequest is passed to MetadataProvider.GetMetadata().
 type MetadataRequest struct {
 	ProviderIDs map[string]string
@@ -64,6 +70,7 @@ type MetadataResult struct {
 	OriginalLanguage     string
 	TitleAliases         []TitleAlias
 	TitleAliasesComplete bool
+	LocalizedTitles      []LocalizedTitle
 	TitleLanguage        string
 	TitleIsFallback      bool
 	ContentRating        string
