@@ -344,40 +344,41 @@ func metadataItemFromResult(result *metadata.MetadataResult, itemType string) (*
 	}
 
 	return &pluginv1.MetadataItem{
-		ProviderId:           result.ProviderIDs["tvdb"],
-		ItemType:             itemType,
-		Title:                result.Title,
-		OriginalTitle:        result.OriginalTitle,
-		SortTitle:            result.SortTitle,
-		Year:                 int32(result.Year),
-		Overview:             result.Overview,
-		OverviewLanguage:     result.OverviewLanguage,
-		Tagline:              result.Tagline,
-		Runtime:              int32(result.Runtime),
-		Genres:               append([]string(nil), result.Genres...),
-		Studios:              append([]string(nil), result.Studios...),
-		Networks:             append([]string(nil), result.Networks...),
-		Countries:            append([]string(nil), result.Countries...),
-		OriginalLanguage:     result.OriginalLanguage,
-		ContentRating:        result.ContentRating,
-		ProviderIds:          providerIDs,
-		Ratings:              ratingsStruct(result.Ratings),
-		PosterPath:           tvdbCanonicalPath(result.PosterPath),
-		PosterThumbhash:      result.PosterThumbhash,
-		BackdropPath:         tvdbCanonicalPath(result.BackdropPath),
-		BackdropThumbhash:    result.BackdropThumbhash,
-		LogoPath:             tvdbCanonicalPath(result.LogoPath),
-		SeasonCount:          int32(result.SeasonCount),
-		FirstAirDate:         result.FirstAirDate,
-		LastAirDate:          result.LastAirDate,
-		AirTime:              result.AirTime,
-		Status:               result.ShowStatus,
-		People:               peopleToRecords(result.People),
-		TitleAliases:         aliasesToProto(result.TitleAliases),
-		TitleAliasesComplete: result.TitleAliasesComplete,
-		LocalizedTitles:      localizedTitlesToProto(result.LocalizedTitles),
-		TitleLanguage:        result.TitleLanguage,
-		TitleIsFallback:      result.TitleIsFallback,
+		ProviderId:            result.ProviderIDs["tvdb"],
+		ItemType:              itemType,
+		Title:                 result.Title,
+		OriginalTitle:         result.OriginalTitle,
+		SortTitle:             result.SortTitle,
+		Year:                  int32(result.Year),
+		Overview:              result.Overview,
+		OverviewLanguage:      result.OverviewLanguage,
+		Tagline:               result.Tagline,
+		Runtime:               int32(result.Runtime),
+		Genres:                append([]string(nil), result.Genres...),
+		Studios:               append([]string(nil), result.Studios...),
+		Networks:              append([]string(nil), result.Networks...),
+		Countries:             append([]string(nil), result.Countries...),
+		OriginalLanguage:      result.OriginalLanguage,
+		ContentRating:         result.ContentRating,
+		ProviderIds:           providerIDs,
+		Ratings:               ratingsStruct(result.Ratings),
+		PosterPath:            tvdbCanonicalPath(result.PosterPath),
+		PosterThumbhash:       result.PosterThumbhash,
+		BackdropPath:          tvdbCanonicalPath(result.BackdropPath),
+		BackdropThumbhash:     result.BackdropThumbhash,
+		LogoPath:              tvdbCanonicalPath(result.LogoPath),
+		SeasonCount:           int32(result.SeasonCount),
+		FirstAirDate:          result.FirstAirDate,
+		LastAirDate:           result.LastAirDate,
+		AirTime:               result.AirTime,
+		Status:                result.ShowStatus,
+		People:                peopleToRecords(result.People),
+		TitleAliases:          aliasesToProto(result.TitleAliases),
+		TitleAliasesComplete:  result.TitleAliasesComplete,
+		LocalizedTitles:       localizedTitlesToProto(result.LocalizedTitles),
+		LocalizedDescriptions: localizedDescriptionsToProto(result.LocalizedDescriptions),
+		TitleLanguage:         result.TitleLanguage,
+		TitleIsFallback:       result.TitleIsFallback,
 	}, nil
 }
 
@@ -396,6 +397,16 @@ func localizedTitlesToProto(titles []metadata.LocalizedTitle) []*pluginv1.Locali
 	out := make([]*pluginv1.LocalizedTitle, 0, len(titles))
 	for _, title := range titles {
 		out = append(out, &pluginv1.LocalizedTitle{Title: title.Title, Language: title.Language})
+	}
+	return out
+}
+
+func localizedDescriptionsToProto(descriptions []metadata.LocalizedDescription) []*pluginv1.LocalizedDescription {
+	out := make([]*pluginv1.LocalizedDescription, 0, len(descriptions))
+	for _, description := range descriptions {
+		out = append(out, &pluginv1.LocalizedDescription{
+			Overview: description.Overview, Tagline: description.Tagline, Language: description.Language,
+		})
 	}
 	return out
 }

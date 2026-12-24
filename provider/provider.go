@@ -192,6 +192,20 @@ func localizedTitles(translations *TranslationData) []metadata.LocalizedTitle {
 	return titles
 }
 
+// localizedDescriptions lists TVDB's overview in each language it has one for.
+func localizedDescriptions(translations *TranslationData) []metadata.LocalizedDescription {
+	if translations == nil {
+		return nil
+	}
+	var descriptions []metadata.LocalizedDescription
+	for _, translation := range translations.OverviewTranslations {
+		if overview := strings.TrimSpace(translation.Overview); overview != "" {
+			descriptions = append(descriptions, metadata.LocalizedDescription{Overview: overview, Language: titleLanguageTag(translation.Language)})
+		}
+	}
+	return descriptions
+}
+
 func appendTitleAlias(aliases []metadata.TitleAlias, title, language, kind string) []metadata.TitleAlias {
 	title = strings.TrimSpace(title)
 	if title == "" {
@@ -324,21 +338,22 @@ func (p *Provider) getMovieMetadata(ctx context.Context, id int, lang string) (*
 	}
 
 	result := &metadata.MetadataResult{
-		HasMetadata:          true,
-		Title:                title.value,
-		OriginalTitle:        movie.Name,
-		OriginalLanguage:     toLang1(movie.OriginalLanguage),
-		TitleAliases:         extendedAliases(title.value, movie.Name, movie.OriginalLanguage, movie.Aliases, movie.Translations),
-		TitleAliasesComplete: true,
-		LocalizedTitles:      localizedTitles(movie.Translations),
-		TitleLanguage:        title.baseLanguage(),
-		TitleIsFallback:      lang != "" && !title.matches(lang),
-		Overview:             overview.value,
-		OverviewLanguage:     textLanguage(lang, overview.baseLanguage(), overview.value),
-		Runtime:              movie.Runtime,
-		Year:                 extractYear(movie.Year),
-		ContentRating:        findContentRating(movie.ContentRatings),
-		ProviderIDs:          map[string]string{"tvdb": strconv.Itoa(movie.ID)},
+		HasMetadata:           true,
+		Title:                 title.value,
+		OriginalTitle:         movie.Name,
+		OriginalLanguage:      toLang1(movie.OriginalLanguage),
+		TitleAliases:          extendedAliases(title.value, movie.Name, movie.OriginalLanguage, movie.Aliases, movie.Translations),
+		TitleAliasesComplete:  true,
+		LocalizedTitles:       localizedTitles(movie.Translations),
+		LocalizedDescriptions: localizedDescriptions(movie.Translations),
+		TitleLanguage:         title.baseLanguage(),
+		TitleIsFallback:       lang != "" && !title.matches(lang),
+		Overview:              overview.value,
+		OverviewLanguage:      textLanguage(lang, overview.baseLanguage(), overview.value),
+		Runtime:               movie.Runtime,
+		Year:                  extractYear(movie.Year),
+		ContentRating:         findContentRating(movie.ContentRatings),
+		ProviderIDs:           map[string]string{"tvdb": strconv.Itoa(movie.ID)},
 	}
 
 	if movie.FirstRelease != nil && movie.FirstRelease.Date != "" && result.Year == 0 {
@@ -399,25 +414,26 @@ func (p *Provider) getSeriesMetadata(ctx context.Context, id int, lang string) (
 	}
 
 	result := &metadata.MetadataResult{
-		HasMetadata:          true,
-		Title:                title.value,
-		OriginalTitle:        series.Name,
-		OriginalLanguage:     toLang1(series.OriginalLanguage),
-		TitleAliases:         extendedAliases(title.value, series.Name, series.OriginalLanguage, series.Aliases, series.Translations),
-		TitleAliasesComplete: true,
-		LocalizedTitles:      localizedTitles(series.Translations),
-		TitleLanguage:        title.baseLanguage(),
-		TitleIsFallback:      lang != "" && !title.matches(lang),
-		Overview:             overview.value,
-		OverviewLanguage:     textLanguage(lang, overview.baseLanguage(), overview.value),
-		Year:                 extractYear(series.Year),
-		ContentRating:        findContentRating(series.ContentRatings),
-		SeasonCount:          officialCount,
-		FirstAirDate:         series.FirstAired,
-		LastAirDate:          series.LastAired,
-		AirTime:              series.AirsTime,
-		ShowStatus:           series.Status.Name,
-		ProviderIDs:          map[string]string{"tvdb": strconv.Itoa(series.ID)},
+		HasMetadata:           true,
+		Title:                 title.value,
+		OriginalTitle:         series.Name,
+		OriginalLanguage:      toLang1(series.OriginalLanguage),
+		TitleAliases:          extendedAliases(title.value, series.Name, series.OriginalLanguage, series.Aliases, series.Translations),
+		TitleAliasesComplete:  true,
+		LocalizedTitles:       localizedTitles(series.Translations),
+		LocalizedDescriptions: localizedDescriptions(series.Translations),
+		TitleLanguage:         title.baseLanguage(),
+		TitleIsFallback:       lang != "" && !title.matches(lang),
+		Overview:              overview.value,
+		OverviewLanguage:      textLanguage(lang, overview.baseLanguage(), overview.value),
+		Year:                  extractYear(series.Year),
+		ContentRating:         findContentRating(series.ContentRatings),
+		SeasonCount:           officialCount,
+		FirstAirDate:          series.FirstAired,
+		LastAirDate:           series.LastAired,
+		AirTime:               series.AirsTime,
+		ShowStatus:            series.Status.Name,
+		ProviderIDs:           map[string]string{"tvdb": strconv.Itoa(series.ID)},
 	}
 
 	fillRemoteIDs(result.ProviderIDs, series.RemoteIDs)

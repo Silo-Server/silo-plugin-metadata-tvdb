@@ -5,7 +5,7 @@ go 1.26.3
 toolchain go1.26.12
 
 require (
-	github.com/Silo-Server/silo-plugin-sdk v0.43.0
+	github.com/Silo-Server/silo-plugin-sdk v0.44.0
 	golang.org/x/sync v0.25.0
 	golang.org/x/time v0.16.0
 	google.golang.org/grpc v1.86.0

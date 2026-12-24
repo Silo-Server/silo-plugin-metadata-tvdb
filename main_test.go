@@ -82,9 +82,10 @@ func TestImageRecordMetadataIncludesArtworkTextSignal(t *testing.T) {
 	}
 }
 
-func TestMetadataItemFromResult_SendsLocalizedTitles(t *testing.T) {
+func TestMetadataItemFromResult_SendsLocalizedText(t *testing.T) {
 	item, err := metadataItemFromResult(&metadata.MetadataResult{
 		HasMetadata: true, Title: "Example", LocalizedTitles: []metadata.LocalizedTitle{{Title: "Exemple", Language: "fr"}},
+		LocalizedDescriptions: []metadata.LocalizedDescription{{Overview: "Un film.", Language: "fr"}},
 	}, "movie")
 	if err != nil {
 		t.Fatal(err)
@@ -92,6 +93,10 @@ func TestMetadataItemFromResult_SendsLocalizedTitles(t *testing.T) {
 	titles := item.GetLocalizedTitles()
 	if len(titles) != 1 || titles[0].GetTitle() != "Exemple" || titles[0].GetLanguage() != "fr" {
 		t.Fatalf("localized titles = %v, want the French title", titles)
+	}
+	descriptions := item.GetLocalizedDescriptions()
+	if len(descriptions) != 1 || descriptions[0].GetOverview() != "Un film." || descriptions[0].GetLanguage() != "fr" {
+		t.Fatalf("localized descriptions = %v, want the French overview", descriptions)
 	}
 }
 
