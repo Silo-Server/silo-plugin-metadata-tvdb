@@ -38,6 +38,10 @@ const (
 	// movieExtendedCacheTTL bounds how long an extended movie record is reused
 	// across Search, GetMetadata, and GetImages during one scan pass.
 	movieExtendedCacheTTL = 5 * time.Minute
+	// translationCacheTTL bounds how long a translation, or TVDB's answer that
+	// it has none, is reused. Search and GetMetadata ask for the same title, and
+	// every season or episode the server refreshes asks for all season names.
+	translationCacheTTL = 5 * time.Minute
 	// maxEpisodePages caps pagination of the bulk episodes endpoint (500/page)
 	// so a malformed paging response cannot spin forever.
 	maxEpisodePages = 100
@@ -46,6 +50,8 @@ const (
 	seriesExtendedCacheMaxEntries = 512
 	movieExtendedCacheMaxEntries  = 2048
 	movieExtendedCacheMaxBytes    = 32 << 20 // Capacity of retained movie JSON buffers.
+	translationCacheMaxEntries    = 4096     // More than the rate limit allows in one TTL.
+	translationCacheMaxBytes      = 4 << 20  // Retained text.
 	httpMaxIdleConns              = 128
 	httpMaxIdlePerHost            = 64
 )
@@ -84,6 +90,7 @@ type Client struct {
 	episodesCache       *responseCache[string, *seriesEpisodes]
 	seriesExtendedCache *responseCache[int, *SeriesExtendedRecord]
 	movieExtendedCache  *responseCache[int, []byte]
+	translationCache    *responseCache[string, *TranslationRecord] // nil: TVDB has none
 }
 
 // seriesEpisodes is the assembled (all-pages) result of the bulk episodes
@@ -112,6 +119,14 @@ func NewClient(rateLimit int) *Client {
 	movies := newResponseCache[int, []byte](movieExtendedCacheTTL, movieExtendedCacheMaxEntries)
 	movies.maxBytes = movieExtendedCacheMaxBytes
 	movies.sizeOf = func(data []byte) int { return cap(data) }
+	translations := newResponseCache[string, *TranslationRecord](translationCacheTTL, translationCacheMaxEntries)
+	translations.maxBytes = translationCacheMaxBytes
+	translations.sizeOf = func(translation *TranslationRecord) int {
+		if translation == nil {
+			return 0
+		}
+		return len(translation.Name) + len(translation.Overview) + len(translation.Tagline)
+	}
 	return &Client{
 		httpClient:              newHTTPClient(),
 		apiKey:                  defaultAPIKey,
@@ -122,6 +137,7 @@ func NewClient(rateLimit int) *Client {
 		episodesCache:           newResponseCache[string, *seriesEpisodes](episodesCacheTTL, episodesCacheMaxEntries),
 		seriesExtendedCache:     newResponseCache[int, *SeriesExtendedRecord](seriesExtendedCacheTTL, seriesExtendedCacheMaxEntries),
 		movieExtendedCache:      movies,
+		translationCache:        translations,
 	}
 }
 
@@ -185,6 +201,7 @@ func (c *Client) setTransport(baseURL string, proxyMode bool) {
 	c.episodesCache.clear()
 	c.seriesExtendedCache.clear()
 	c.movieExtendedCache.clear()
+	c.translationCache.clear()
 }
 
 // ---------------------------------------------------------------------------
@@ -633,45 +650,48 @@ func (c *Client) GetSeasonExtended(ctx context.Context, id int) (*SeasonExtended
 	return &resp.Data, nil
 }
 
+// getTranslation fetches one translation, or errTVDBNotFound when there is
+// none. TVDB's answers are cached, "none" included; a failure is not. Callers
+// share the record and must not change it.
+func (c *Client) getTranslation(ctx context.Context, path string) (*TranslationRecord, error) {
+	translation, err := c.translationCache.getOrFetchConditional(ctx, path, func(fetchCtx context.Context) (*TranslationRecord, bool, error) {
+		var resp apiResponse[TranslationRecord]
+		err := c.doGet(fetchCtx, path, &resp)
+		if errors.Is(err, errTVDBNotFound) {
+			// TVDB explains its 404, which get adds to the error. One without
+			// an explanation can come from a gateway and proves nothing.
+			return nil, errors.Unwrap(err) != nil, nil
+		}
+		if err != nil {
+			return nil, false, err
+		}
+		return &resp.Data, resp.Status == "success", nil
+	})
+	if err == nil && translation == nil {
+		return nil, errTVDBNotFound
+	}
+	return translation, err
+}
+
 // GetSeriesTranslation fetches a single-language translation for a series.
 // Use TVDB's language code, including regional codes like pt and zhtw.
 func (c *Client) GetSeriesTranslation(ctx context.Context, id int, lang3 string) (*TranslationRecord, error) {
-	path := fmt.Sprintf("/series/%d/translations/%s", id, url.PathEscape(lang3))
-	var resp apiResponse[TranslationRecord]
-	if err := c.doGet(ctx, path, &resp); err != nil {
-		return nil, err
-	}
-	return &resp.Data, nil
+	return c.getTranslation(ctx, fmt.Sprintf("/series/%d/translations/%s", id, url.PathEscape(lang3)))
 }
 
 // GetMovieTranslation fetches a single-language translation for a movie.
 func (c *Client) GetMovieTranslation(ctx context.Context, id int, lang3 string) (*TranslationRecord, error) {
-	path := fmt.Sprintf("/movies/%d/translations/%s", id, url.PathEscape(lang3))
-	var resp apiResponse[TranslationRecord]
-	if err := c.doGet(ctx, path, &resp); err != nil {
-		return nil, err
-	}
-	return &resp.Data, nil
+	return c.getTranslation(ctx, fmt.Sprintf("/movies/%d/translations/%s", id, url.PathEscape(lang3)))
 }
 
 // GetSeasonTranslation fetches a single-language translation for a season.
 func (c *Client) GetSeasonTranslation(ctx context.Context, id int, lang3 string) (*TranslationRecord, error) {
-	path := fmt.Sprintf("/seasons/%d/translations/%s", id, url.PathEscape(lang3))
-	var resp apiResponse[TranslationRecord]
-	if err := c.doGet(ctx, path, &resp); err != nil {
-		return nil, err
-	}
-	return &resp.Data, nil
+	return c.getTranslation(ctx, fmt.Sprintf("/seasons/%d/translations/%s", id, url.PathEscape(lang3)))
 }
 
 // GetEpisodeTranslation fetches a single-language translation for an episode.
 func (c *Client) GetEpisodeTranslation(ctx context.Context, id int, lang3 string) (*TranslationRecord, error) {
-	path := fmt.Sprintf("/episodes/%d/translations/%s", id, url.PathEscape(lang3))
-	var resp apiResponse[TranslationRecord]
-	if err := c.doGet(ctx, path, &resp); err != nil {
-		return nil, err
-	}
-	return &resp.Data, nil
+	return c.getTranslation(ctx, fmt.Sprintf("/episodes/%d/translations/%s", id, url.PathEscape(lang3)))
 }
 
 // ---------------------------------------------------------------------------

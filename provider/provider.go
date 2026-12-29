@@ -638,6 +638,9 @@ func (p *Provider) GetSeasons(ctx context.Context, req metadata.SeasonsRequest) 
 		g.SetLimit(5)
 
 		for i, s := range orderSeasons {
+			if s.lacksTranslation(lang3) {
+				continue
+			}
 			g.Go(func() error {
 				tr, err := p.client.GetSeasonTranslation(gctx, s.ID, lang3)
 				if err != nil {

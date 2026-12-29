@@ -81,7 +81,7 @@ type responseCache[K comparable, V any] struct {
 	// Entries have a fixed lifetime from insertion. The oldest is both
 	// the first to expire and the first to evict when the cache fills.
 	order []K
-	// Only the movie cache budgets response bytes and reclaims expired
+	// Only the movie and translation caches budget bytes and reclaim expired
 	// entries while idle. The other caches expire on access as before.
 	maxBytes int
 	sizeOf   func(V) int
