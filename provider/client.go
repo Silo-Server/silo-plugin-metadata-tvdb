@@ -45,9 +45,16 @@ const (
 	// maxEpisodePages caps pagination of the bulk episodes endpoint (500/page)
 	// so a malformed paging response cannot spin forever.
 	maxEpisodePages = 100
-	// Cache entry caps bound memory use during long refresh runs.
+	// Cache caps bound memory use during long scans and refresh runs. The byte
+	// caps count the size of TVDB's answers; decoded, they take less. Silo comes
+	// back to a series for every season and refreshes several at once, so the
+	// caps leave room for a group of long shows in two languages: a daily show
+	// with 15,000 episodes takes about 10 MB for each. What is pushed out too
+	// early, or is larger than its cap, is fetched again for the next season.
 	episodesCacheMaxEntries       = 512
+	episodesCacheMaxBytes         = 64 << 20
 	seriesExtendedCacheMaxEntries = 512
+	seriesExtendedCacheMaxBytes   = 32 << 20
 	movieExtendedCacheMaxEntries  = 2048
 	movieExtendedCacheMaxBytes    = 32 << 20 // Capacity of retained movie JSON buffers.
 	translationCacheMaxEntries    = 4096     // More than the rate limit allows in one TTL.
@@ -98,6 +105,7 @@ type Client struct {
 type seriesEpisodes struct {
 	series   SeriesBaseRecord
 	episodes []EpisodeBaseRecord
+	size     int // bytes of TVDB's answers
 }
 
 func newHTTPClient() *http.Client {
@@ -116,6 +124,12 @@ func NewClient(rateLimit int) *Client {
 	if rateLimit <= 0 {
 		rateLimit = 50
 	}
+	episodes := newResponseCache[string, *seriesEpisodes](episodesCacheTTL, episodesCacheMaxEntries)
+	episodes.maxBytes = episodesCacheMaxBytes
+	episodes.sizeOf = func(list *seriesEpisodes) int { return list.size }
+	series := newResponseCache[int, *SeriesExtendedRecord](seriesExtendedCacheTTL, seriesExtendedCacheMaxEntries)
+	series.maxBytes = seriesExtendedCacheMaxBytes
+	series.sizeOf = func(record *SeriesExtendedRecord) int { return record.size }
 	movies := newResponseCache[int, []byte](movieExtendedCacheTTL, movieExtendedCacheMaxEntries)
 	movies.maxBytes = movieExtendedCacheMaxBytes
 	movies.sizeOf = func(data []byte) int { return cap(data) }
@@ -134,8 +148,8 @@ func NewClient(rateLimit int) *Client {
 		limiter:                 rate.NewLimiter(rate.Limit(rateLimit), rateLimit),
 		rateGate:                make(chan struct{}, 1),
 		proxyBackpressureBudget: defaultProxyBackpressureBudget,
-		episodesCache:           newResponseCache[string, *seriesEpisodes](episodesCacheTTL, episodesCacheMaxEntries),
-		seriesExtendedCache:     newResponseCache[int, *SeriesExtendedRecord](seriesExtendedCacheTTL, seriesExtendedCacheMaxEntries),
+		episodesCache:           episodes,
+		seriesExtendedCache:     series,
 		movieExtendedCache:      movies,
 		translationCache:        translations,
 	}
@@ -299,9 +313,30 @@ const noTranslationMessage = "NotFoundException"
 // doGet executes a GET request against the TVDB API with rate limiting,
 // Bearer token auth, automatic 401 refresh, and JSON decoding into dest.
 func (c *Client) doGet(ctx context.Context, path string, dest any) error {
-	return c.get(ctx, path, func(body io.Reader) error {
-		return json.NewDecoder(io.LimitReader(body, maxResponseBody)).Decode(dest)
+	_, err := c.doGetSized(ctx, path, dest)
+	return err
+}
+
+// doGetSized is doGet for an answer a byte-limited cache keeps. It also returns
+// the size of the answer, which is close to the memory its decoded form takes.
+func (c *Client) doGetSized(ctx context.Context, path string, dest any) (int, error) {
+	var counted countingReader
+	err := c.get(ctx, path, func(body io.Reader) error {
+		counted = countingReader{reader: io.LimitReader(body, maxResponseBody)}
+		return json.NewDecoder(&counted).Decode(dest)
 	})
+	return counted.size, err
+}
+
+type countingReader struct {
+	reader io.Reader
+	size   int
+}
+
+func (r *countingReader) Read(p []byte) (int, error) {
+	n, err := r.reader.Read(p)
+	r.size += n
+	return n, err
 }
 
 func (c *Client) get(ctx context.Context, path string, decode func(io.Reader) error) error {
@@ -585,9 +620,11 @@ func (c *Client) GetSeriesExtended(ctx context.Context, id int) (*SeriesExtended
 	return c.seriesExtendedCache.getOrFetch(ctx, id, func(fetchCtx context.Context) (*SeriesExtendedRecord, error) {
 		path := fmt.Sprintf("/series/%d/extended?meta=translations", id)
 		var resp apiResponse[SeriesExtendedRecord]
-		if err := c.doGet(fetchCtx, path, &resp); err != nil {
+		size, err := c.doGetSized(fetchCtx, path, &resp)
+		if err != nil {
 			return nil, err
 		}
+		resp.Data.size = size
 		return &resp.Data, nil
 	})
 }
@@ -714,9 +751,11 @@ func (c *Client) GetSeriesEpisodes(ctx context.Context, id int, seasonType, lang
 		path = fmt.Sprintf("/series/%d/episodes/%s/%s?page=%d", id, url.PathEscape(seasonType), url.PathEscape(lang3), page)
 	}
 	var resp apiResponse[SeriesEpisodesData]
-	if err := c.doGet(ctx, path, &resp); err != nil {
+	size, err := c.doGetSized(ctx, path, &resp)
+	if err != nil {
 		return nil, nil, err
 	}
+	resp.Data.size = size
 	return &resp.Data, resp.Links, nil
 }
 
@@ -728,23 +767,21 @@ func (c *Client) GetSeriesEpisodes(ctx context.Context, id int, seasonType, lang
 func (c *Client) getAllSeriesEpisodes(ctx context.Context, id int, seasonType, lang3 string) (*seriesEpisodes, error) {
 	key := fmt.Sprintf("%d|%s|%s", id, seasonType, lang3)
 	return c.episodesCache.getOrFetch(ctx, key, func(fetchCtx context.Context) (*seriesEpisodes, error) {
-		var (
-			series   SeriesBaseRecord
-			episodes []EpisodeBaseRecord
-		)
+		var list seriesEpisodes
 		for page := 0; page < maxEpisodePages; page++ {
 			data, lnks, err := c.GetSeriesEpisodes(fetchCtx, id, seasonType, lang3, page)
 			if err != nil {
 				return nil, err
 			}
 			if page == 0 {
-				series = data.Series
+				list.series = data.Series
 			}
-			episodes = append(episodes, data.Episodes...)
+			list.episodes = append(list.episodes, data.Episodes...)
+			list.size += data.size
 			if len(data.Episodes) == 0 || lnks == nil || lnks.Next == nil || *lnks.Next == "" {
 				break
 			}
 		}
-		return &seriesEpisodes{series: series, episodes: episodes}, nil
+		return &list, nil
 	})
 }

@@ -116,6 +116,8 @@ type SeriesExtendedRecord struct {
 	LatestNetwork   *NetworkRecord     `json:"latestNetwork"`
 	OriginalNetwork *NetworkRecord     `json:"originalNetwork"`
 	AirsTime        string             `json:"airsTime"`
+
+	size int // bytes of TVDB's answer
 }
 
 // ---------------------------------------------------------------------------
@@ -234,6 +236,8 @@ type SeasonExtendedRecord struct {
 type SeriesEpisodesData struct {
 	Series   SeriesBaseRecord    `json:"series"`
 	Episodes []EpisodeBaseRecord `json:"episodes"`
+
+	size int // bytes of TVDB's answer
 }
 
 // EpisodeBaseRecord is an episode from a season extended response.
