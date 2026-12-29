@@ -14,6 +14,9 @@ import (
 	"github.com/Silo-Server/silo-plugin-tvdb/metadata"
 )
 
+// noTranslationBody is TVDB's answer, with status 404, when it has no translation.
+const noTranslationBody = `{"status":"failure","message":"NotFoundException: error fetching translation","data":null}`
+
 // translationServer serves one Japanese series and records every translation
 // request. answer returns the status and body for a translation path.
 func translationServer(t *testing.T, seasons string, answer func(path string, call int) (int, string)) (*Provider, func() map[string]int) {
@@ -66,7 +69,7 @@ func TestGetSeasonsAsksForEachTranslationOnce(t *testing.T) {
 		`{"id":207,"number":7,` + official + `,"nameTranslations":[null],"overviewTranslations":[]}`,
 	}, ","), func(path string, _ int) (int, string) {
 		if path == "/seasons/203/translations/eng" || path == "/seasons/206/translations/eng" {
-			return http.StatusNotFound, `{"message":"none"}`
+			return http.StatusNotFound, noTranslationBody
 		}
 		id := strings.Split(path, "/")[2]
 		return http.StatusOK, fmt.Sprintf(`{"status":"success","data":{"name":"Name %s","overview":"Overview %s","language":"eng"}}`, id, id)
@@ -107,7 +110,6 @@ func TestGetSeasonsAsksForEachTranslationOnce(t *testing.T) {
 func TestMissingTitleTranslationIsRememberedButFailureIsNot(t *testing.T) {
 	t.Parallel()
 
-	const none = `{"status":"failure","message":"NotFoundException: error fetching translation","data":null}`
 	for _, tc := range []struct {
 		name        string
 		status      int
@@ -115,10 +117,12 @@ func TestMissingTitleTranslationIsRememberedButFailureIsNot(t *testing.T) {
 		second      string
 		wantRequest int
 	}{
-		{"none", http.StatusNotFound, none, "Original", 1},
+		{"none", http.StatusNotFound, noTranslationBody, "Original", 1},
 		{"client error", http.StatusBadRequest, `{"message":"failed"}`, "Titre", 2},
-		{"404 from a gateway", http.StatusNotFound, "<html>not found</html>", "Titre", 2},
+		{"404 page from a gateway", http.StatusNotFound, "<html>not found</html>", "Titre", 2},
+		{"404 JSON from a gateway", http.StatusNotFound, `{"message":"no route matched"}`, "Titre", 2},
 		{"failure with status 200", http.StatusOK, `{"status":"failure","data":null}`, "Titre", 2},
+		{"success without data", http.StatusOK, `{"status":"success","data":null}`, "Titre", 2},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()

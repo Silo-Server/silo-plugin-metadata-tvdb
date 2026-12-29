@@ -125,7 +125,7 @@ func NewClient(rateLimit int) *Client {
 		if translation == nil {
 			return 0
 		}
-		return len(translation.Name) + len(translation.Overview) + len(translation.Tagline)
+		return len(translation.Name) + len(translation.Overview) + len(translation.Tagline) + len(translation.Language)
 	}
 	return &Client{
 		httpClient:              newHTTPClient(),
@@ -291,6 +291,10 @@ func (c *Client) getToken() string {
 // ---------------------------------------------------------------------------
 
 var errTVDBNotFound = errors.New("tvdb: HTTP 404")
+
+// noTranslationMessage is in the message of TVDB's 404 for a translation it
+// doesn't have: "NotFoundException: error fetching translation".
+const noTranslationMessage = "NotFoundException"
 
 // doGet executes a GET request against the TVDB API with rate limiting,
 // Bearer token auth, automatic 401 refresh, and JSON decoding into dest.
@@ -658,14 +662,14 @@ func (c *Client) getTranslation(ctx context.Context, path string) (*TranslationR
 		var resp apiResponse[TranslationRecord]
 		err := c.doGet(fetchCtx, path, &resp)
 		if errors.Is(err, errTVDBNotFound) {
-			// TVDB explains its 404, which get adds to the error. One without
-			// an explanation can come from a gateway and proves nothing.
-			return nil, errors.Unwrap(err) != nil, nil
+			// Any other 404 can come from a gateway and proves nothing.
+			return nil, strings.Contains(err.Error(), noTranslationMessage), nil
 		}
 		if err != nil {
 			return nil, false, err
 		}
-		return &resp.Data, resp.Status == "success", nil
+		hasText := resp.Data.Name != "" || resp.Data.Overview != ""
+		return &resp.Data, resp.Status == "success" && hasText, nil
 	})
 	if err == nil && translation == nil {
 		return nil, errTVDBNotFound
