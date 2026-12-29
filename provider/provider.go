@@ -325,7 +325,7 @@ func (p *Provider) getMovieMetadata(ctx context.Context, id int, lang string) (*
 	if lang != "" && (!title.matches(lang) || overview.needsLookup(lang)) {
 		title.selectEmbeddedTitle(movie.Translations, lang)
 		if !title.matches(lang) || !overview.matches(lang) {
-			if err := title.fetchTranslation(ctx, id, lang, &overview, p.client.GetMovieTranslation); err != nil {
+			if err := title.fetchTranslation(ctx, id, lang, &overview, p.client.GetMovieTranslation); err != nil && !errors.Is(err, errTVDBNotFound) {
 				slog.Warn("tvdb: movie translation fetch failed", "movie_id", id, "lang", lang, "error", err)
 			}
 		}
@@ -407,7 +407,7 @@ func (p *Provider) getSeriesMetadata(ctx context.Context, id int, lang string) (
 			overview = embedded
 		}
 		if !title.matches(lang) || !overview.matches(lang) {
-			if err := title.fetchTranslation(ctx, id, lang, &overview, p.client.GetSeriesTranslation); err != nil {
+			if err := title.fetchTranslation(ctx, id, lang, &overview, p.client.GetSeriesTranslation); err != nil && !errors.Is(err, errTVDBNotFound) {
 				slog.Warn("tvdb: series translation fetch failed", "series_id", id, "lang", lang, "error", err)
 			}
 		}
@@ -647,7 +647,9 @@ func (p *Provider) GetSeasons(ctx context.Context, req metadata.SeasonsRequest) 
 					if gctx.Err() != nil {
 						return gctx.Err()
 					}
-					slog.Warn("tvdb: season translation fetch failed", "season_id", s.ID, "lang", lang3, "error", err)
+					if !errors.Is(err, errTVDBNotFound) {
+						slog.Warn("tvdb: season translation fetch failed", "season_id", s.ID, "lang", lang3, "error", err)
+					}
 					return nil
 				}
 				if tr != nil {
