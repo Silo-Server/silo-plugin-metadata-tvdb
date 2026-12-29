@@ -45,9 +45,14 @@ const (
 	// maxEpisodePages caps pagination of the bulk episodes endpoint (500/page)
 	// so a malformed paging response cannot spin forever.
 	maxEpisodePages = 100
-	// Cache entry caps bound memory use during long refresh runs.
+	// Series and episode budgets count response bytes. Sparse records can
+	// take more memory after decoding. Leave room for several long shows in
+	// two languages: lists that do not fit together can evict each other and
+	// force each season to download the same lists again.
 	episodesCacheMaxEntries       = 512
+	episodesCacheMaxBytes         = 64 << 20
 	seriesExtendedCacheMaxEntries = 512
+	seriesExtendedCacheMaxBytes   = 32 << 20
 	movieExtendedCacheMaxEntries  = 2048
 	movieExtendedCacheMaxBytes    = 32 << 20 // Capacity of retained movie JSON buffers.
 	translationCacheMaxEntries    = 4096     // More than the rate limit allows in one TTL.
@@ -98,6 +103,7 @@ type Client struct {
 type seriesEpisodes struct {
 	series   SeriesBaseRecord
 	episodes []EpisodeBaseRecord
+	size     int // bytes of TVDB's answers
 }
 
 func newHTTPClient() *http.Client {
@@ -116,6 +122,12 @@ func NewClient(rateLimit int) *Client {
 	if rateLimit <= 0 {
 		rateLimit = 50
 	}
+	episodes := newResponseCache[string, *seriesEpisodes](episodesCacheTTL, episodesCacheMaxEntries)
+	episodes.maxBytes = episodesCacheMaxBytes
+	episodes.sizeOf = func(list *seriesEpisodes) int { return list.size }
+	series := newResponseCache[int, *SeriesExtendedRecord](seriesExtendedCacheTTL, seriesExtendedCacheMaxEntries)
+	series.maxBytes = seriesExtendedCacheMaxBytes
+	series.sizeOf = func(record *SeriesExtendedRecord) int { return record.size }
 	movies := newResponseCache[int, []byte](movieExtendedCacheTTL, movieExtendedCacheMaxEntries)
 	movies.maxBytes = movieExtendedCacheMaxBytes
 	movies.sizeOf = func(data []byte) int { return cap(data) }
@@ -134,8 +146,8 @@ func NewClient(rateLimit int) *Client {
 		limiter:                 rate.NewLimiter(rate.Limit(rateLimit), rateLimit),
 		rateGate:                make(chan struct{}, 1),
 		proxyBackpressureBudget: defaultProxyBackpressureBudget,
-		episodesCache:           newResponseCache[string, *seriesEpisodes](episodesCacheTTL, episodesCacheMaxEntries),
-		seriesExtendedCache:     newResponseCache[int, *SeriesExtendedRecord](seriesExtendedCacheTTL, seriesExtendedCacheMaxEntries),
+		episodesCache:           episodes,
+		seriesExtendedCache:     series,
 		movieExtendedCache:      movies,
 		translationCache:        translations,
 	}
@@ -292,16 +304,38 @@ func (c *Client) getToken() string {
 
 var errTVDBNotFound = errors.New("tvdb: HTTP 404")
 
-// noTranslationMessage is in the message of TVDB's 404 for a translation it
-// doesn't have: "NotFoundException: error fetching translation".
-const noTranslationMessage = "NotFoundException"
+// Only TVDB's specific translation miss is safe to cache. Other 404s
+// still allow a regional lookup to fall back to the base language.
+const noTranslationMessage = "NotFoundException: error fetching translation"
+
+var errNoTranslation = fmt.Errorf("%w: %s", errTVDBNotFound, noTranslationMessage)
 
 // doGet executes a GET request against the TVDB API with rate limiting,
 // Bearer token auth, automatic 401 refresh, and JSON decoding into dest.
 func (c *Client) doGet(ctx context.Context, path string, dest any) error {
-	return c.get(ctx, path, func(body io.Reader) error {
-		return json.NewDecoder(io.LimitReader(body, maxResponseBody)).Decode(dest)
+	_, err := c.doGetSized(ctx, path, dest)
+	return err
+}
+
+// doGetSized also returns the number of response bytes read by the decoder.
+func (c *Client) doGetSized(ctx context.Context, path string, dest any) (int, error) {
+	var counted countingReader
+	err := c.get(ctx, path, func(body io.Reader) error {
+		counted = countingReader{reader: io.LimitReader(body, maxResponseBody)}
+		return json.NewDecoder(&counted).Decode(dest)
 	})
+	return counted.size, err
+}
+
+type countingReader struct {
+	reader io.Reader
+	size   int
+}
+
+func (r *countingReader) Read(p []byte) (int, error) {
+	n, err := r.reader.Read(p)
+	r.size += n
+	return n, err
 }
 
 func (c *Client) get(ctx context.Context, path string, decode func(io.Reader) error) error {
@@ -444,6 +478,9 @@ func (c *Client) get(ctx context.Context, path string, decode func(io.Reader) er
 			}
 			var apiErr apiError
 			if err := json.Unmarshal(body, &apiErr); err == nil && apiErr.Message != "" {
+				if resp.StatusCode == http.StatusNotFound && apiErr.Status == "failure" && apiErr.Message == noTranslationMessage {
+					return errNoTranslation
+				}
 				return fmt.Errorf("%w: %s", statusErr, apiErr.Message)
 			}
 			return statusErr
@@ -585,9 +622,11 @@ func (c *Client) GetSeriesExtended(ctx context.Context, id int) (*SeriesExtended
 	return c.seriesExtendedCache.getOrFetch(ctx, id, func(fetchCtx context.Context) (*SeriesExtendedRecord, error) {
 		path := fmt.Sprintf("/series/%d/extended?meta=translations", id)
 		var resp apiResponse[SeriesExtendedRecord]
-		if err := c.doGet(fetchCtx, path, &resp); err != nil {
+		size, err := c.doGetSized(fetchCtx, path, &resp)
+		if err != nil {
 			return nil, err
 		}
+		resp.Data.size = size
 		return &resp.Data, nil
 	})
 }
@@ -654,25 +693,24 @@ func (c *Client) GetSeasonExtended(ctx context.Context, id int) (*SeasonExtended
 	return &resp.Data, nil
 }
 
-// getTranslation fetches one translation, or errTVDBNotFound when there is
+// getTranslation fetches one translation, or errNoTranslation when there is
 // none. TVDB's answers are cached, "none" included; a failure is not. Callers
 // share the record and must not change it.
 func (c *Client) getTranslation(ctx context.Context, path string) (*TranslationRecord, error) {
 	translation, err := c.translationCache.getOrFetchConditional(ctx, path, func(fetchCtx context.Context) (*TranslationRecord, bool, error) {
 		var resp apiResponse[TranslationRecord]
 		err := c.doGet(fetchCtx, path, &resp)
-		if errors.Is(err, errTVDBNotFound) {
-			// Any other 404 can come from a gateway and proves nothing.
-			return nil, strings.Contains(err.Error(), noTranslationMessage), nil
+		if errors.Is(err, errNoTranslation) {
+			return nil, true, nil
 		}
 		if err != nil {
 			return nil, false, err
 		}
-		hasText := resp.Data.Name != "" || resp.Data.Overview != ""
+		hasText := strings.TrimSpace(resp.Data.Name) != "" || strings.TrimSpace(resp.Data.Overview) != ""
 		return &resp.Data, resp.Status == "success" && hasText, nil
 	})
 	if err == nil && translation == nil {
-		return nil, errTVDBNotFound
+		return nil, errNoTranslation
 	}
 	return translation, err
 }
@@ -714,9 +752,11 @@ func (c *Client) GetSeriesEpisodes(ctx context.Context, id int, seasonType, lang
 		path = fmt.Sprintf("/series/%d/episodes/%s/%s?page=%d", id, url.PathEscape(seasonType), url.PathEscape(lang3), page)
 	}
 	var resp apiResponse[SeriesEpisodesData]
-	if err := c.doGet(ctx, path, &resp); err != nil {
+	size, err := c.doGetSized(ctx, path, &resp)
+	if err != nil {
 		return nil, nil, err
 	}
+	resp.Data.size = size
 	return &resp.Data, resp.Links, nil
 }
 
@@ -728,23 +768,21 @@ func (c *Client) GetSeriesEpisodes(ctx context.Context, id int, seasonType, lang
 func (c *Client) getAllSeriesEpisodes(ctx context.Context, id int, seasonType, lang3 string) (*seriesEpisodes, error) {
 	key := fmt.Sprintf("%d|%s|%s", id, seasonType, lang3)
 	return c.episodesCache.getOrFetch(ctx, key, func(fetchCtx context.Context) (*seriesEpisodes, error) {
-		var (
-			series   SeriesBaseRecord
-			episodes []EpisodeBaseRecord
-		)
+		var list seriesEpisodes
 		for page := 0; page < maxEpisodePages; page++ {
 			data, lnks, err := c.GetSeriesEpisodes(fetchCtx, id, seasonType, lang3, page)
 			if err != nil {
 				return nil, err
 			}
 			if page == 0 {
-				series = data.Series
+				list.series = data.Series
 			}
-			episodes = append(episodes, data.Episodes...)
+			list.episodes = append(list.episodes, data.Episodes...)
+			list.size += data.size
 			if len(data.Episodes) == 0 || lnks == nil || lnks.Next == nil || *lnks.Next == "" {
 				break
 			}
 		}
-		return &seriesEpisodes{series: series, episodes: episodes}, nil
+		return &list, nil
 	})
 }

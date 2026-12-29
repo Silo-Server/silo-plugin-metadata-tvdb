@@ -567,3 +567,69 @@ func TestCachedFetchProxyBackpressureDeadline(t *testing.T) {
 		})
 	})
 }
+
+// paddedTransport answers each series and each of ten episode pages with an
+// answer close to the size limit, and counts the requests.
+type paddedTransport struct{ requests atomic.Int32 }
+
+func (p *paddedTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	p.requests.Add(1)
+	padding := strings.Repeat("x", maxResponseBody-1024)
+	body := `{"data":{"token":"token"}}`
+	switch {
+	case strings.HasSuffix(req.URL.Path, "/extended"):
+		body = `{"data":{"id":1,"padding":"` + padding + `"}}`
+	case strings.Contains(req.URL.Path, "/episodes/"):
+		next := `"more"`
+		if req.URL.Query().Get("page") == "9" {
+			next = "null"
+		}
+		body = `{"data":{"episodes":[{"id":1,"seasonNumber":1,"padding":"` + padding + `"}]},"links":{"next":` + next + `}}`
+	}
+	return &http.Response{StatusCode: http.StatusOK, Header: http.Header{}, Body: io.NopCloser(strings.NewReader(body)), Request: req}, nil
+}
+
+// A scan of many series must not keep every record it saw, and an idle plugin
+// must let go of them. A show's episode list still has to fit, however long, or
+// it is fetched again for every season.
+func TestSeriesCachesByteLimitAndIdleExpiry(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		client := NewClient(1000)
+		transport := new(paddedTransport)
+		client.httpClient.Transport = transport
+
+		// Smaller limits keep the test quick: two records, one episode list.
+		client.seriesExtendedCache.maxBytes /= seriesExtendedCacheMaxBytes / (2 * maxResponseBody)
+		client.episodesCache.maxBytes /= 2
+
+		for id := range 4 {
+			if _, err := client.GetSeriesExtended(t.Context(), id+1); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if got := client.seriesExtendedCache.len(); got != 2 {
+			t.Errorf("series cache holds %d records, want 2", got)
+		}
+
+		for id := range 2 {
+			before := transport.requests.Load()
+			for range 3 { // seasons
+				if _, err := client.getAllSeriesEpisodes(t.Context(), id+1, officialSeasonType, ""); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if got := transport.requests.Load() - before; got != 10 {
+				t.Errorf("a ten-page episode list took %d requests for three seasons, want 10", got)
+			}
+		}
+		if got := client.episodesCache.len(); got != 1 {
+			t.Errorf("episode cache holds %d lists of 20 MB, want 1", got)
+		}
+
+		time.Sleep(max(seriesExtendedCacheTTL, episodesCacheTTL))
+		synctest.Wait()
+		if series, episodes := client.seriesExtendedCache.len(), client.episodesCache.len(); series != 0 || episodes != 0 {
+			t.Errorf("idle caches keep %d series and %d episode lists", series, episodes)
+		}
+	})
+}
