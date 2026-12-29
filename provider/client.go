@@ -45,12 +45,10 @@ const (
 	// maxEpisodePages caps pagination of the bulk episodes endpoint (500/page)
 	// so a malformed paging response cannot spin forever.
 	maxEpisodePages = 100
-	// Cache caps bound memory use during long scans and refresh runs. The byte
-	// caps count the size of TVDB's answers; decoded, they take less. Silo comes
-	// back to a series for every season and refreshes several at once, so the
-	// caps leave room for a group of long shows in two languages: a daily show
-	// with 15,000 episodes takes about 10 MB for each. What is pushed out too
-	// early, or is larger than its cap, is fetched again for the next season.
+	// Series and episode budgets count response bytes. Sparse records can
+	// take more memory after decoding. Leave room for several long shows in
+	// two languages: lists that do not fit together can evict each other and
+	// force each season to download the same lists again.
 	episodesCacheMaxEntries       = 512
 	episodesCacheMaxBytes         = 64 << 20
 	seriesExtendedCacheMaxEntries = 512
@@ -306,9 +304,11 @@ func (c *Client) getToken() string {
 
 var errTVDBNotFound = errors.New("tvdb: HTTP 404")
 
-// noTranslationMessage is in the message of TVDB's 404 for a translation it
-// doesn't have: "NotFoundException: error fetching translation".
-const noTranslationMessage = "NotFoundException"
+// Only TVDB's specific translation miss is safe to cache. Other 404s
+// still allow a regional lookup to fall back to the base language.
+const noTranslationMessage = "NotFoundException: error fetching translation"
+
+var errNoTranslation = fmt.Errorf("%w: %s", errTVDBNotFound, noTranslationMessage)
 
 // doGet executes a GET request against the TVDB API with rate limiting,
 // Bearer token auth, automatic 401 refresh, and JSON decoding into dest.
@@ -317,8 +317,7 @@ func (c *Client) doGet(ctx context.Context, path string, dest any) error {
 	return err
 }
 
-// doGetSized is doGet for an answer a byte-limited cache keeps. It also returns
-// the size of the answer, which is close to the memory its decoded form takes.
+// doGetSized also returns the number of response bytes read by the decoder.
 func (c *Client) doGetSized(ctx context.Context, path string, dest any) (int, error) {
 	var counted countingReader
 	err := c.get(ctx, path, func(body io.Reader) error {
@@ -479,6 +478,9 @@ func (c *Client) get(ctx context.Context, path string, decode func(io.Reader) er
 			}
 			var apiErr apiError
 			if err := json.Unmarshal(body, &apiErr); err == nil && apiErr.Message != "" {
+				if resp.StatusCode == http.StatusNotFound && apiErr.Status == "failure" && apiErr.Message == noTranslationMessage {
+					return errNoTranslation
+				}
 				return fmt.Errorf("%w: %s", statusErr, apiErr.Message)
 			}
 			return statusErr
@@ -691,25 +693,24 @@ func (c *Client) GetSeasonExtended(ctx context.Context, id int) (*SeasonExtended
 	return &resp.Data, nil
 }
 
-// getTranslation fetches one translation, or errTVDBNotFound when there is
+// getTranslation fetches one translation, or errNoTranslation when there is
 // none. TVDB's answers are cached, "none" included; a failure is not. Callers
 // share the record and must not change it.
 func (c *Client) getTranslation(ctx context.Context, path string) (*TranslationRecord, error) {
 	translation, err := c.translationCache.getOrFetchConditional(ctx, path, func(fetchCtx context.Context) (*TranslationRecord, bool, error) {
 		var resp apiResponse[TranslationRecord]
 		err := c.doGet(fetchCtx, path, &resp)
-		if errors.Is(err, errTVDBNotFound) {
-			// Any other 404 can come from a gateway and proves nothing.
-			return nil, strings.Contains(err.Error(), noTranslationMessage), nil
+		if errors.Is(err, errNoTranslation) {
+			return nil, true, nil
 		}
 		if err != nil {
 			return nil, false, err
 		}
-		hasText := resp.Data.Name != "" || resp.Data.Overview != ""
+		hasText := strings.TrimSpace(resp.Data.Name) != "" || strings.TrimSpace(resp.Data.Overview) != ""
 		return &resp.Data, resp.Status == "success" && hasText, nil
 	})
 	if err == nil && translation == nil {
-		return nil, errTVDBNotFound
+		return nil, errNoTranslation
 	}
 	return translation, err
 }

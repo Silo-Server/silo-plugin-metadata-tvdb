@@ -121,6 +121,8 @@ func TestMissingTitleTranslationIsRememberedButFailureIsNot(t *testing.T) {
 		{"client error", http.StatusBadRequest, `{"message":"failed"}`, "Titre", 2},
 		{"404 page from a gateway", http.StatusNotFound, "<html>not found</html>", "Titre", 2},
 		{"404 JSON from a gateway", http.StatusNotFound, `{"message":"no route matched"}`, "Titre", 2},
+		{"unrelated gateway exception", http.StatusNotFound, `{"status":"failure","message":"RouteNotFoundException: error fetching translation"}`, "Titre", 2},
+		{"blank translation", http.StatusOK, `{"status":"success","data":{"name":"  ","overview":"\t"}}`, "Titre", 2},
 		{"failure with status 200", http.StatusOK, `{"status":"failure","data":null}`, "Titre", 2},
 		{"success without data", http.StatusOK, `{"status":"success","data":null}`, "Titre", 2},
 	} {
