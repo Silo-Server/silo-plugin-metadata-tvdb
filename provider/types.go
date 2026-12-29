@@ -1,5 +1,11 @@
 package provider
 
+import (
+	"encoding/json"
+	"slices"
+	"strings"
+)
+
 // ---------------------------------------------------------------------------
 // Generic API envelope
 // ---------------------------------------------------------------------------
@@ -171,6 +177,41 @@ type SeasonBaseRecord struct {
 	Number   int        `json:"number"`
 	Image    string     `json:"image"`
 	Year     string     `json:"year"`
+
+	NameTranslations     languageCodes `json:"nameTranslations"`
+	OverviewTranslations languageCodes `json:"overviewTranslations"`
+}
+
+// lacksTranslation reports whether TVDB says the season has no name and no
+// overview in lang3. It is false when the record doesn't say.
+func (s SeasonBaseRecord) lacksTranslation(lang3 string) bool {
+	return s.NameTranslations != nil && s.OverviewTranslations != nil &&
+		!slices.Contains(s.NameTranslations, lang3) && !slices.Contains(s.OverviewTranslations, lang3)
+}
+
+// languageCodes lists the languages a record has text in. It is empty when TVDB
+// lists none, and nil when the list is absent or in a form we don't know.
+type languageCodes []string
+
+// UnmarshalJSON accepts one code per element and the form TVDB sends today, a
+// single element with every code joined by commas: ["eng,deu,spa"].
+func (l *languageCodes) UnmarshalJSON(data []byte) error {
+	*l = nil
+	var values []string
+	if err := json.Unmarshal(data, &values); err != nil || values == nil {
+		return nil // The list only saves requests, so it must not fail the record.
+	}
+	codes := make(languageCodes, 0, len(values))
+	for _, value := range values {
+		for code := range strings.SplitSeq(value, ",") {
+			if code = strings.TrimSpace(code); code == "" {
+				return nil // [null] or [""]: not a list we know
+			}
+			codes = append(codes, strings.ToLower(code))
+		}
+	}
+	*l = codes
+	return nil
 }
 
 // SeasonExtendedRecord is returned by GET /seasons/{id}/extended.
